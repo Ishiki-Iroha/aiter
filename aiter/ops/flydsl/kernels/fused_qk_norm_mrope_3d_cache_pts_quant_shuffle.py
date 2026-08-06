@@ -437,12 +437,15 @@ def _build_kv_kernel(
         #  * NEOX pairs: active lanes own strided columns in [0, D/2).
         # Keeping these as layouts makes the distribution independent of the
         # arithmetic used to enumerate each thread's values.
-        # logical_divide(row, layout_rms_values) assigns one contiguous vector
-        # to each of the RMS_GROUP participating lanes.
+        # Divide qkv directly along D for the two per-lane ownership maps.
+        # None preserves the token and head modes.
         layout_rms_values = fx.make_layout(PROD_VEC_SIZE, stride=1)
         layout_pair_ownership = fx.make_layout(
             (PAIR_LANES, PAIRS_PER_LANE), stride=(1, PAIR_LANES)
         )
+        qkv_rms_tiler = fx.make_tile(None, None, layout_rms_values)
+        pair_tiler_2d = fx.make_tile(None, layout_pair_ownership)
+        pair_tiler_3d = fx.make_tile(None, None, layout_pair_ownership)
         layout_head = fx.make_layout(D, stride=1)
         layout_stage = fx.make_layout((block_size, D), stride=(D, 1))
         layout_k_runs = fx.make_layout((D // x, block_size), stride=(block_size, 1))
@@ -462,26 +465,9 @@ def _build_kv_kernel(
         )
         copy_128b = fx.make_copy_atom(fx.UniversalCopy128b(), CACHE_FX_TYPE)
 
-        def partition_pairs(row, lane):
-            """Partition a D-wide row into this lane's NEOX pairs.
-
-            The resulting coordinates are [pair, half], where half 0/1
-            selects columns col/col+D/2 without flattening the ownership
-            layout into an explicitly calculated column index.
-            """
-            return fx.slice(
-                fx.logical_divide(row, layout_pair_ownership),
-                ((lane, None), None),
-            )
-
-        def load_rms_sumsq(row, lane):
-            tiles = fx.logical_divide(row, layout_rms_values)
+        def load_rms_sumsq(tile):
             reg = fx.make_rmem_tensor(layout_rms_values, fx.BFloat16)
-            fx.copy_atom_call(
-                copy_rms,
-                fx.slice(tiles, (None, fx.Int32(lane))),
-                reg,
-            )
+            fx.copy_atom_call(copy_rms, tile, reg)
             values = reg.load().to(fx.Float32)
             acc = fx.Float32(0.0)
             for i in range_constexpr(PROD_VEC_SIZE):
@@ -538,13 +524,21 @@ def _build_kv_kernel(
         if const_expr(cache_is_fp8):
             k_scale_value = fx.Float32(k_scale[0])
             v_scale_value = fx.Float32(v_scale[0])
-        k_head_rows = fx.slice(qkv, (None, H_Q + head, None))
-        v_head_rows = fx.slice(qkv, (None, H_Q + H_KV + head, None))
+        qkv_rms_tiles = fx.logical_divide(qkv, qkv_rms_tiler)
+        qkv_pair_tiles = fx.logical_divide(qkv, pair_tiler_3d)
+        weight_pair_tiles = fx.logical_divide(k_norm_w, layout_pair_ownership)
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         k_lds = lds.k_lds
         v_lds = lds.v_lds
         k_lds_view = k_lds.view(layout_stage)
         v_lds_view = v_lds.view(layout_stage)
+        k_lds_pair_tiles = fx.logical_divide(k_lds_view, pair_tiler_2d)
+        v_lds_pair_tiles = fx.logical_divide(v_lds_view, pair_tiler_2d)
+        row_coords = fx.Tensor(fx.make_view(fx.make_int_tuple(0), layout_head))
+        coord_pair_tiles = fx.logical_divide(row_coords, layout_pair_ownership)
+        if const_expr(emit_flat_kv):
+            k_out_pair_tiles = fx.logical_divide(k_out, pair_tiler_3d)
+            v_out_pair_tiles = fx.logical_divide(v_out, pair_tiler_3d)
         mapping_ok = lds.mapping_ok
 
         tok0 = (blk + page_block_offset) * block_size
@@ -566,8 +560,6 @@ def _build_kv_kernel(
             if token_local < block_size:
                 tok = tok0 + fx.Int32(token_local)
                 if tok < num_tokens:
-                    k_row = fx.slice(k_head_rows, (tok, None))
-                    v_row = fx.slice(v_head_rows, (tok, None))
                     if const_expr(emit_flat_kv):
                         flat_slot_valid = fx.Int64(slot_mapping[tok]) >= fx.Int64(0)
                     # ---- K: RMSNorm (over full D) + interleaved-mrope RoPE +
@@ -579,7 +571,11 @@ def _build_kv_kernel(
                     # Larger heads retain one row per native wave and
                     # broadcast the lower half's reduction result.
                     if pair_lane < RMS_GROUP:
-                        sumsq_local = load_rms_sumsq(k_row, pair_lane)
+                        rms_tile = fx.slice(
+                            qkv_rms_tiles,
+                            (tok, H_Q + head, (None, fx.Int32(pair_lane))),
+                        )
+                        sumsq_local = load_rms_sumsq(rms_tile)
                     sumsq = rms_reduce_add(
                         sumsq_local,
                         pair_lane,
@@ -588,28 +584,32 @@ def _build_kv_kernel(
                     rstd = fx.rsqrt(sumsq * (1.0 / D) + eps, fastmath=fm_fast)
 
                     if pair_lane < PAIR_LANES:
-                        k_pairs = partition_pairs(k_row, pair_lane)
-                        v_pairs = partition_pairs(v_row, pair_lane)
-                        w_pairs = partition_pairs(k_norm_w, pair_lane)
-                        k_lds_pairs = partition_pairs(
-                            fx.slice(k_lds_view, (token_local, None)), pair_lane
+                        pair_coord = ((fx.Int32(pair_lane), None), None)
+                        k_pairs = fx.slice(
+                            qkv_pair_tiles,
+                            (tok, H_Q + head, pair_coord),
                         )
-                        v_lds_pairs = partition_pairs(
-                            fx.slice(v_lds_view, (token_local, None)), pair_lane
+                        v_pairs = fx.slice(
+                            qkv_pair_tiles,
+                            (tok, H_Q + H_KV + head, pair_coord),
                         )
-                        row_coords = fx.Tensor(
-                            fx.make_view(fx.make_int_tuple(0), layout_head)
+                        w_pairs = fx.slice(weight_pair_tiles, pair_coord)
+                        k_lds_pairs = fx.slice(
+                            k_lds_pair_tiles, (token_local, pair_coord)
                         )
-                        pair_coords = partition_pairs(row_coords, pair_lane)
+                        v_lds_pairs = fx.slice(
+                            v_lds_pair_tiles, (token_local, pair_coord)
+                        )
+                        pair_coords = fx.slice(coord_pair_tiles, pair_coord)
 
                         k_out_pairs = (0,0)
                         v_out_pairs = (0,0)
                         if const_expr(emit_flat_kv):
-                            k_out_pairs = partition_pairs(
-                                fx.slice(k_out, (tok, head, None)), pair_lane
+                            k_out_pairs = fx.slice(
+                                k_out_pair_tiles, (tok, head, pair_coord)
                             )
-                            v_out_pairs = partition_pairs(
-                                fx.slice(v_out, (tok, head, None)), pair_lane
+                            v_out_pairs = fx.slice(
+                                v_out_pair_tiles, (tok, head, pair_coord)
                             )
                         for p in range_constexpr(PAIRS_PER_LANE):
                             col = fx.Int32(fx.get_scalar(pair_coords[p, 0]))
