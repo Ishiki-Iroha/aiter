@@ -178,7 +178,8 @@ def _build_q_kernel(
     D = head_size
     HALF = D // 2
     PROD_VEC_SIZE = D // RMS_GROUP
-    VEC_PAIRS = max(1, HALF // WAVE)
+    PAIR_LANES = RMS_GROUP if D == 64 else WAVE
+    PAIRS_PER_LANE = HALF // PAIR_LANES
     Q_ROWS_PER_WAVE = WAVE // RMS_GROUP if D == 64 else 1
 
     kname = f"qk_norm_mrope_q_D{D}_flydsl"
@@ -206,85 +207,71 @@ def _build_q_kernel(
                 fx.make_layout((cos_sin.shape[0], HALF), cos_sin.stride),
             )
         )
+        layout_rms_values = fx.make_layout(PROD_VEC_SIZE, stride=1)
+        layout_pair_tv = fx.make_layout(
+            (PAIR_LANES, (PAIRS_PER_LANE, 2)),
+            stride=(1, (PAIR_LANES, HALF)),
+        )
+        qkv_rms_tiles = fx.logical_divide(
+            qkv, fx.make_tile(None, None, layout_rms_values)
+        )
+        qkv_pair_view = fx.composition(
+            qkv, fx.make_tile(None, None, layout_pair_tv)
+        )
+        weight_pair_view = fx.composition(q_norm_w, layout_pair_tv)
+        out_pair_view = fx.composition(
+            q_out, fx.make_tile(None, None, layout_pair_tv)
+        )
+        copy_rms = fx.make_copy_atom(
+            fx.UniversalCopy(PROD_VEC_SIZE * fx.BFloat16.width), fx.BFloat16
+        )
 
         bid_x = fx.block_idx.x
         bid_t = fx.block_idx.y  # token id within this launch chunk
         tok = fx.Int32(bid_t) + token_offset
         tid = fx.thread_idx.x  # 0..WAVE-1
 
-        if const_expr(D == 64):
-            # Each 32-lane half-wave owns a separate head. This preserves the
-            # production reduction order while using both halves of wave64.
-            logical_lane = tid % RMS_GROUP
-            logical_group = tid // RMS_GROUP
-            head = fx.Int32(bid_x) * Q_ROWS_PER_WAVE + logical_group
-            if head < num_heads_q:
-                x0 = fx.Float32(qkv[tok, head, logical_lane])
-                x1 = fx.Float32(qkv[tok, head, logical_lane + HALF])
-                sumsq_local = fx.Float32(0.0)
-                for i in range_constexpr(PROD_VEC_SIZE):
-                    norm_col = fx.Int32(logical_lane) * PROD_VEC_SIZE + i
-                    norm_x = fx.Float32(qkv[tok, head, norm_col])
-                    sumsq_local = sumsq_local + norm_x * norm_x
-                sumsq = rms_reduce_add(sumsq_local, logical_lane, broadcast_half=False)
-                rstd = fx.rsqrt(sumsq * (1.0 / D) + eps, fastmath=fm_fast)
-                w0 = fx.Float32(q_norm_w[logical_lane])
-                w1 = fx.Float32(q_norm_w[logical_lane + HALF])
-                if const_expr(gemma_norm):
-                    w0 = w0 + fx.Float32(1.0)
-                    w1 = w1 + fx.Float32(1.0)
-                # The production kernel stores RMSNorm output in vec_t<T>
-                # (T=bf16) before applying RoPE, cast to match.
-                xn0 = (x0 * rstd * w0).to(fx.BFloat16).to(fx.Float32)
-                xn1 = (x1 * rstd * w1).to(fx.BFloat16).to(fx.Float32)
-                cos_v, sin_v = mrope_cos_sin(
-                    logical_lane,
-                    tok,
-                    positions,
-                    cos_t,
-                    sin_t,
-                    mrope_section,
-                    is_interleaved,
-                )
-                o0 = xn0 * cos_v - xn1 * sin_v
-                o1 = xn1 * cos_v + xn0 * sin_v
-                q_out[tok, head, logical_lane] = o0.to(fx.BFloat16)
-                q_out[tok, head, logical_lane + HALF] = o1.to(fx.BFloat16)
-        else:
-            head = bid_x
-            # ---- Pass 1: load this thread's VEC_PAIRS pairs, reduce sum-sq
-            # over the full D-wide row via one wave butterfly. ----
-            x0s, x1s = [], []
+        def compute_head(head, pair_lane):
             sumsq_local = fx.Float32(0.0)
-            if tid < RMS_GROUP:
+            if pair_lane < RMS_GROUP:
+                rms_tile = fx.slice(
+                    qkv_rms_tiles,
+                    (tok, head, (None, fx.Int32(pair_lane))),
+                )
+                rms_reg = fx.make_rmem_tensor(layout_rms_values, fx.BFloat16)
+                fx.copy_atom_call(copy_rms, rms_tile, rms_reg)
+                rms_values = rms_reg.load().to(fx.Float32)
                 for i in range_constexpr(PROD_VEC_SIZE):
-                    norm_col = fx.Int32(tid) * PROD_VEC_SIZE + i
-                    norm_x = fx.Float32(qkv[tok, head, norm_col])
-                    sumsq_local = sumsq_local + norm_x * norm_x
-            for k in range_constexpr(VEC_PAIRS):
-                col = tid + WAVE * k
-                x0 = fx.Float32(qkv[tok, head, col])
-                x1 = fx.Float32(qkv[tok, head, col + HALF])
-                x0s.append(x0)
-                x1s.append(x1)
+                    value = rms_values[i]
+                    sumsq_local = sumsq_local + value * value
 
-            # Split here to ostensibly hide some latency
-            # TODO: Verify with better benchmarks
-            sumsq = rms_reduce_add(sumsq_local, tid)
+            lane_coord = (fx.Int32(pair_lane), None)
+            q_pairs = fx.slice(qkv_pair_view, (tok, head, lane_coord))
+            w_pairs = fx.slice(weight_pair_view, lane_coord)
+            out_pairs = fx.slice(out_pair_view, (tok, head, lane_coord))
+            x0s, x1s = [], []
+            for p in range_constexpr(PAIRS_PER_LANE):
+                x0s.append(fx.Float32(q_pairs[p, 0]))
+                x1s.append(fx.Float32(q_pairs[p, 1]))
+
+            sumsq = rms_reduce_add(
+                sumsq_local,
+                pair_lane,
+                broadcast_half=D != 64,
+            )
             rstd = fx.rsqrt(sumsq * (1.0 / D) + eps, fastmath=fm_fast)
 
-            # ---- Pass 2: per-pair weight + RoPE + store. ----
-            for k in range_constexpr(VEC_PAIRS):
-                col = tid + WAVE * k
-                w0 = fx.Float32(q_norm_w[col])
-                w1 = fx.Float32(q_norm_w[col + HALF])
+            for p in range_constexpr(PAIRS_PER_LANE):
+                col = fx.Int32(pair_lane) + fx.Int32(p * PAIR_LANES)
+                w0 = fx.Float32(w_pairs[p, 0])
+                w1 = fx.Float32(w_pairs[p, 1])
                 if const_expr(gemma_norm):
                     w0 = w0 + fx.Float32(1.0)
                     w1 = w1 + fx.Float32(1.0)
-                # Match the bf16 RMSNorm materialization in the production
-                # kernel before the fp32 RoPE arithmetic.
-                xn0 = (x0s[k] * rstd * w0).to(fx.BFloat16).to(fx.Float32)
-                xn1 = (x1s[k] * rstd * w1).to(fx.BFloat16).to(fx.Float32)
+                # Match the production bf16 RMSNorm materialization before
+                # applying RoPE in fp32.
+                xn0 = (x0s[p] * rstd * w0).to(fx.BFloat16).to(fx.Float32)
+                xn1 = (x1s[p] * rstd * w1).to(fx.BFloat16).to(fx.Float32)
                 cos_v, sin_v = mrope_cos_sin(
                     col,
                     tok,
@@ -296,8 +283,19 @@ def _build_q_kernel(
                 )
                 o0 = xn0 * cos_v - xn1 * sin_v
                 o1 = xn1 * cos_v + xn0 * sin_v
-                q_out[tok, head, col] = o0.to(fx.BFloat16)
-                q_out[tok, head, col + HALF] = o1.to(fx.BFloat16)
+                out_pairs[p, 0] = o0.to(fx.BFloat16)
+                out_pairs[p, 1] = o1.to(fx.BFloat16)
+
+        if const_expr(D == 64):
+            # Each 32-lane half-wave owns a separate head. This preserves the
+            # production reduction order while using both halves of wave64.
+            logical_lane = tid % RMS_GROUP
+            logical_group = tid // RMS_GROUP
+            head = fx.Int32(bid_x) * Q_ROWS_PER_WAVE + logical_group
+            if head < num_heads_q:
+                compute_head(head, logical_lane)
+        else:
+            compute_head(bid_x, tid)
 
     @flyc.jit
     def launch(
