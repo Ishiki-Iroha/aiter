@@ -501,6 +501,7 @@ def _build_kv_kernel(
         def _fp8_clamp(value: fx.Float32):
             fp8_min, fp8_max = _fp8_range()
             # Note: min(), max() here cannot be traced by FlyDSL correctly
+            # FIXME: NaN values will be clamped to min, max. Check whether this matches intended semantics
             vout = value if value > fp8_min else fp8_min # noqa: FURB136
             vout = vout if vout < fp8_max else fp8_max # noqa: FURB136
             return vout
@@ -519,6 +520,7 @@ def _build_kv_kernel(
         t = fx.thread_idx.x  # 0..KV_THREADS-1
 
         if const_expr(cache_is_fp8):
+            # Precompute 1 / scale
             k_scale_value = 1 / fx.Float32(k_scale[0])
             v_scale_value = 1 / fx.Float32(v_scale[0])
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
