@@ -506,9 +506,8 @@ def _build_kv_kernel(
             return vout
 
         def quant_pair_fp8(v0, v1, scale):
-            inv_s = 1 / scale
-            s0 = _fp8_clamp(v0 * inv_s)
-            s1 = _fp8_clamp(v1 * inv_s)
+            s0 = _fp8_clamp(v0 * scale)
+            s1 = _fp8_clamp(v1 * scale)
 
             packed = fx.Int32(fx.rocdl.cvt_pk_fp8_f32(T.i32, s0, s1, fx.Int32(0), 0))
             byte0 = packed.to(fx.Int8)
@@ -520,8 +519,8 @@ def _build_kv_kernel(
         t = fx.thread_idx.x  # 0..KV_THREADS-1
 
         if const_expr(cache_is_fp8):
-            k_scale_value = fx.Float32(k_scale[0])
-            v_scale_value = fx.Float32(v_scale[0])
+            k_scale_value = 1 / fx.Float32(k_scale[0])
+            v_scale_value = 1 / fx.Float32(v_scale[0])
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         k_lds = lds.k_lds
         v_lds = lds.v_lds
