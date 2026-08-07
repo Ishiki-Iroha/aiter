@@ -445,7 +445,6 @@ def _build_kv_kernel(
             stride=(1, (PAIR_LANES, HALF)),
         )
         qkv_rms_tiler = fx.make_tile(None, None, layout_rms_values)
-        layout_head = fx.make_layout(D, stride=1)
         layout_stage = fx.make_layout((block_size, D), stride=(D, 1))
         layout_k_runs = fx.make_layout((D // x, block_size), stride=(block_size, 1))
         layout_v_runs = fx.make_layout((block_size // x, D), stride=(D, 1))
@@ -558,8 +557,6 @@ def _build_kv_kernel(
         v_lds_pair_view = fx.composition(
             v_lds_view, fx.make_tile(None, layout_pair_tv)
         )
-        row_coords = fx.Tensor(fx.make_view(fx.make_int_tuple(0), layout_head))
-        coord_pair_view = fx.composition(row_coords, layout_pair_tv)
         lane_coord = (fx.Int32(pair_lane), None)
         qkv_lane_pairs = fx.slice(
             qkv_pair_view, (None, None, lane_coord)
@@ -571,7 +568,10 @@ def _build_kv_kernel(
         v_lds_lane_pairs = fx.slice(
             v_lds_pair_view, (None, lane_coord)
         )
-        lane_pair_coords = fx.slice(coord_pair_view, lane_coord)
+        lane_pair_cols = [
+            fx.Int32(pair_lane) + fx.Int32(p * PAIR_LANES)
+            for p in range_constexpr(PAIRS_PER_LANE)
+        ]
         if const_expr(emit_flat_kv):
             k_out_pair_view = fx.composition(
                 k_out, fx.make_tile(None, None, layout_pair_tv)
@@ -613,84 +613,81 @@ def _build_kv_kernel(
                     )
                     rstd = fx.rsqrt(sumsq * (1.0 / D) + eps, fastmath=fm_fast)
 
-                    if pair_lane < PAIR_LANES:
-                        k_pairs = fx.slice(
-                            qkv_lane_pairs,
-                            (tok, H_Q + head, None),
-                        )
-                        v_pairs = fx.slice(
-                            qkv_lane_pairs,
-                            (tok, H_Q + H_KV + head, None),
-                        )
-                        k_lds_pairs = fx.slice(
-                            k_lds_lane_pairs, (token_local, None)
-                        )
-                        v_lds_pairs = fx.slice(
-                            v_lds_lane_pairs, (token_local, None)
-                        )
+                    k_pairs = fx.slice(
+                        qkv_lane_pairs, (tok, H_Q + head, None)
+                    )
+                    v_pairs = fx.slice(
+                        qkv_lane_pairs, (tok, H_Q + H_KV + head, None)
+                    )
+                    k_lds_pairs = fx.slice(
+                        k_lds_lane_pairs, (token_local, None)
+                    )
+                    v_lds_pairs = fx.slice(
+                        v_lds_lane_pairs, (token_local, None)
+                    )
 
-                        k_out_pairs = (0,0)
-                        v_out_pairs = (0,0)
-                        if const_expr(emit_flat_kv):
-                            k_out_pairs = fx.slice(
-                                k_out_lane_pairs, (tok, head, None)
-                            )
-                            v_out_pairs = fx.slice(
-                                v_out_lane_pairs, (tok, head, None)
-                            )
-                        for p in range_constexpr(PAIRS_PER_LANE):
-                            col = fx.Int32(fx.get_scalar(lane_pair_coords[p, 0]))
-                            k0 = fx.Float32(k_pairs[p, 0])
-                            k1 = fx.Float32(k_pairs[p, 1])
-                            w0 = fx.Float32(w_lane_pairs[p, 0])
-                            w1 = fx.Float32(w_lane_pairs[p, 1])
-                            if const_expr(gemma_norm):
-                                w0 = w0 + fx.Float32(1.0)
-                                w1 = w1 + fx.Float32(1.0)
-                            # Production materializes the weighted RMSNorm
-                            # result as bf16 before RoPE.
-                            xn0 = (k0 * rstd * w0).to(fx.BFloat16).to(fx.Float32)
-                            xn1 = (k1 * rstd * w1).to(fx.BFloat16).to(fx.Float32)
-                            cos_v, sin_v = mrope_cos_sin(
-                                col,
-                                tok,
-                                positions,
-                                cos_t,
-                                sin_t,
-                                mrope_section,
-                                is_interleaved,
-                            )
-                            o0 = xn0 * cos_v - xn1 * sin_v
-                            o1 = xn1 * cos_v + xn0 * sin_v
-                            if const_expr(cache_is_fp8):
-                                # Production assigns RoPE output to vec_t<bf16>
-                                # before converting that vector to FP8.
-                                o0 = o0.to(fx.BFloat16)
-                                o1 = o1.to(fx.BFloat16)
-                                kb0, kb1 = quant_pair_fp8(o0, o1, k_scale_value)
-                            else:
-                                kb0 = o0.to(fx.BFloat16)
-                                kb1 = o1.to(fx.BFloat16)
-                            k_lds_pairs[p, 0] = kb0
-                            k_lds_pairs[p, 1] = kb1
-                            if const_expr(emit_flat_kv) and flat_slot_valid:
-                                k_out_pairs[p, 0] = kb0
-                                k_out_pairs[p, 1] = kb1
+                    k_out_pairs = (0, 0)
+                    v_out_pairs = (0, 0)
+                    if const_expr(emit_flat_kv):
+                        k_out_pairs = fx.slice(
+                            k_out_lane_pairs, (tok, head, None)
+                        )
+                        v_out_pairs = fx.slice(
+                            v_out_lane_pairs, (tok, head, None)
+                        )
+                    for p in range_constexpr(PAIRS_PER_LANE):
+                        col = lane_pair_cols[p]
+                        k0 = fx.Float32(k_pairs[p, 0])
+                        k1 = fx.Float32(k_pairs[p, 1])
+                        w0 = fx.Float32(w_lane_pairs[p, 0])
+                        w1 = fx.Float32(w_lane_pairs[p, 1])
+                        if const_expr(gemma_norm):
+                            w0 = w0 + fx.Float32(1.0)
+                            w1 = w1 + fx.Float32(1.0)
+                        # Production materializes the weighted RMSNorm
+                        # result as bf16 before RoPE.
+                        xn0 = (k0 * rstd * w0).to(fx.BFloat16).to(fx.Float32)
+                        xn1 = (k1 * rstd * w1).to(fx.BFloat16).to(fx.Float32)
+                        cos_v, sin_v = mrope_cos_sin(
+                            col,
+                            tok,
+                            positions,
+                            cos_t,
+                            sin_t,
+                            mrope_section,
+                            is_interleaved,
+                        )
+                        o0 = xn0 * cos_v - xn1 * sin_v
+                        o1 = xn1 * cos_v + xn0 * sin_v
+                        if const_expr(cache_is_fp8):
+                            # Production assigns RoPE output to vec_t<bf16>
+                            # before converting that vector to FP8.
+                            o0 = o0.to(fx.BFloat16)
+                            o1 = o1.to(fx.BFloat16)
+                            kb0, kb1 = quant_pair_fp8(o0, o1, k_scale_value)
+                        else:
+                            kb0 = o0.to(fx.BFloat16)
+                            kb1 = o1.to(fx.BFloat16)
+                        k_lds_pairs[p, 0] = kb0
+                        k_lds_pairs[p, 1] = kb1
+                        if const_expr(emit_flat_kv) and flat_slot_valid:
+                            k_out_pairs[p, 0] = kb0
+                            k_out_pairs[p, 1] = kb1
 
-                        # ---- V: raw + per-tensor fp8 quant (no norm/rope) ----
-                        for p in range_constexpr(PAIRS_PER_LANE):
-                            v0 = fx.Float32(v_pairs[p, 0])
-                            v1 = fx.Float32(v_pairs[p, 1])
-                            if const_expr(cache_is_fp8):
-                                vb0, vb1 = quant_pair_fp8(v0, v1, v_scale_value)
-                            else:
-                                vb0 = v0.to(fx.BFloat16)
-                                vb1 = v1.to(fx.BFloat16)
-                            v_lds_pairs[p, 0] = vb0
-                            v_lds_pairs[p, 1] = vb1
-                            if const_expr(emit_flat_kv) and flat_slot_valid:
-                                v_out_pairs[p, 0] = vb0
-                                v_out_pairs[p, 1] = vb1
+                    # ---- V: raw + per-tensor fp8 quant (no norm/rope) ----
+                    for p in range_constexpr(PAIRS_PER_LANE):
+                        v0 = fx.Float32(v_pairs[p, 0])
+                        v1 = fx.Float32(v_pairs[p, 1])
+                        if const_expr(cache_is_fp8):
+                            vb0, vb1 = quant_pair_fp8(v0, v1, v_scale_value)
+                        else:
+                            vb0 = v0.to(fx.BFloat16)
+                            vb1 = v1.to(fx.BFloat16)
+                        v_lds_pairs[p, 0] = vb0
+                        v_lds_pairs[p, 1] = vb1
+                        if const_expr(emit_flat_kv) and flat_slot_valid:
+                            v_out_pairs[p, 0] = vb0
+                            v_out_pairs[p, 1] = vb1
 
         # Wave 0 checks whether the whole logical page maps to one aligned
         # physical page. Other mappings use the scatter path.
