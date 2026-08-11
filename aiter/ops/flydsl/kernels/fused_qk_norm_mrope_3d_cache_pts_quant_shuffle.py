@@ -673,8 +673,8 @@ def _build_kv_kernel(
                             k_out_pairs[p, 0] = kb0
                             k_out_pairs[p, 1] = kb1
 
-                    # ---- V: raw + per-tensor fp8 quant (no norm/rope) ----
-                    for p in range_constexpr(PAIRS_PER_LANE):
+                        # ---- V: raw + per-tensor fp8 quant (no norm/rope) ----
+
                         v0 = fx.Float32(v_pairs[p, 0])
                         v1 = fx.Float32(v_pairs[p, 1])
                         if const_expr(cache_is_fp8):
