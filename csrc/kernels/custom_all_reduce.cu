@@ -600,6 +600,28 @@ void all_gather_reg_limited_pair(fptr_t _fa,
                      static_cast<int>(block_limit));
 }
 
+void custom_all_reduce_barrier(fptr_t _fa)
+{
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto fa            = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    fa->dispatchRankBarrier(stream);
+}
+
+void custom_all_reduce_barrier_after_ready(fptr_t _fa,
+                                           const aiter_tensor_t& ready,
+                                           int64_t expected)
+{
+    if(ready.numel() != 1 || ready.element_size() != sizeof(uint32_t))
+        throw std::runtime_error("ready barrier requires one 32-bit value");
+    HipDeviceGuard device_guard(ready.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto fa            = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    fa->dispatchRankBarrierAfterReady(
+        stream,
+        reinterpret_cast<const uint32_t*>(ready.data_ptr()),
+        static_cast<uint32_t>(expected));
+}
+
 void all_gather_unreg(fptr_t _fa,
                       const aiter_tensor_t& inp,
                       int64_t reg_buffer,

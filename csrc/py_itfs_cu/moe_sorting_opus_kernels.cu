@@ -29,7 +29,8 @@ void moe_sorting_opus_fwd(aiter_tensor_t& topk_ids,
                           std::optional<aiter_tensor_t> reverse_sorted,
                           int stage_order_rank,
                           int stage_order_source_count,
-                          int stage_order_chunks_per_source)
+                          int stage_order_chunks_per_source,
+                          int stage_order_pad_after_stage)
 {
     AITER_CHECK(topk_weights.dtype() == AITER_DTYPE_fp32,
                 "topk_weights must be FP32 (float32)");
@@ -53,6 +54,8 @@ void moe_sorting_opus_fwd(aiter_tensor_t& topk_ids,
                     "tokens per source must divide evenly across stage-order chunks");
         AITER_CHECK((tokens_per_source / stage_order_chunks_per_source) % 16 == 0,
                     "tokens per stage-order chunk must be 16-token aligned");
+        AITER_CHECK(stage_order_pad_after_stage < stage_order_chunks_per_source,
+                    "stage-order padding boundary must precede the final chunk");
         AITER_CHECK(!num_local_tokens.has_value(),
                     "stage ordering does not support dynamic local token counts");
         AITER_CHECK(moe_sorting_opus_get_workspace_size(
@@ -107,6 +110,7 @@ void moe_sorting_opus_fwd(aiter_tensor_t& topk_ids,
          static_cast<int>(moe_buf.element_size()),
          stage_order_rank,
          stage_order_source_count,
-         stage_order_chunks_per_source},
+         stage_order_chunks_per_source,
+         stage_order_pad_after_stage},
         {stream});
 }

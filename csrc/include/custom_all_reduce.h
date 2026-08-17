@@ -70,6 +70,10 @@ void all_gather_reg_limited_pair(fptr_t _fa,
                                  const aiter_tensor_t& out1,
                                  int64_t dim,
                                  int64_t block_limit);
+void custom_all_reduce_barrier(fptr_t _fa);
+void custom_all_reduce_barrier_after_ready(fptr_t _fa,
+                                           const aiter_tensor_t& ready,
+                                           int64_t expected);
 void all_gather_unreg(fptr_t _fa,
                       const aiter_tensor_t& inp,
                       int64_t reg_buffer,

@@ -821,6 +821,32 @@ __global__ void __launch_bounds__(512, 1) allgather_lastdim(RankData* _dp,
     end_sync<ngpus, true>(sg, self_sg, rank);
 }
 
+template <int ngpus>
+__global__ void custom_allreduce_rank_barrier(
+    RankSignals sg, Signal* self_sg, int rank)
+{
+    start_sync<ngpus>(sg, self_sg, rank);
+}
+
+template <int ngpus>
+__global__ void custom_allreduce_rank_barrier_after_ready(
+    RankSignals sg,
+    Signal* self_sg,
+    int rank,
+    const uint32_t* ready,
+    uint32_t expected)
+{
+    if(threadIdx.x == 0)
+    {
+        while(__scoped_atomic_load_n(ready,
+                                     __ATOMIC_ACQUIRE,
+                                     __MEMORY_SCOPE_SYSTEM) != expected)
+            __builtin_amdgcn_s_sleep(1);
+    }
+    __syncthreads();
+    start_sync<ngpus>(sg, self_sg, rank);
+}
+
 // ========== reduce_scatter kernel start ==========
 //
 // reduce_scatter has 3 categories depending on where the scatter dim sits in
@@ -4170,6 +4196,49 @@ void dispatchAllGatherPair(hipStream_t stream,
             ptrs0, ptrs1, sg_, self_sg_, output0, output1, rank_, size0, size1);
         break;
     default: printf("paired allgather world_size error\n");
+    }
+}
+
+void dispatchRankBarrier(hipStream_t stream)
+{
+    constexpr int threads = 64;
+    switch(world_size_)
+    {
+    case 8:
+        custom_allreduce_rank_barrier<8><<<1, threads, 0, stream>>>(
+            sg_, self_sg_, rank_);
+        break;
+    case 4:
+        custom_allreduce_rank_barrier<4><<<1, threads, 0, stream>>>(
+            sg_, self_sg_, rank_);
+        break;
+    case 2:
+        custom_allreduce_rank_barrier<2><<<1, threads, 0, stream>>>(
+            sg_, self_sg_, rank_);
+        break;
+    default: printf("custom allreduce barrier world_size error\n");
+    }
+}
+
+void dispatchRankBarrierAfterReady(
+    hipStream_t stream, const uint32_t* ready, uint32_t expected)
+{
+    constexpr int threads = 64;
+    switch(world_size_)
+    {
+    case 8:
+        custom_allreduce_rank_barrier_after_ready<8><<<1, threads, 0, stream>>>(
+            sg_, self_sg_, rank_, ready, expected);
+        break;
+    case 4:
+        custom_allreduce_rank_barrier_after_ready<4><<<1, threads, 0, stream>>>(
+            sg_, self_sg_, rank_, ready, expected);
+        break;
+    case 2:
+        custom_allreduce_rank_barrier_after_ready<2><<<1, threads, 0, stream>>>(
+            sg_, self_sg_, rank_, ready, expected);
+        break;
+    default: printf("custom allreduce barrier world_size error\n");
     }
 }
 

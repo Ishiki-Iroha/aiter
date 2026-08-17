@@ -29,7 +29,8 @@ void moe_sorting_opus_fwd(aiter_tensor_t& topk_ids,
                           std::optional<aiter_tensor_t> reverse_sorted   = std::nullopt,
                           int stage_order_rank                           = -1,
                           int stage_order_source_count                   = 1,
-                          int stage_order_chunks_per_source              = 1);
+                          int stage_order_chunks_per_source              = 1,
+                          int stage_order_pad_after_stage                = -1);
 
 #ifdef MOE_SORTING_OPUS_IMPL
 // ============================================================================
@@ -452,10 +453,13 @@ struct MoeSortingHostArgs
 
     // Optional Stage1 arrival order. When enabled, the multiphase writer keeps
     // the same expert bins/padding but visits tokens as local source first,
-    // followed by every remote source chunk in chunk-major order.
+    // followed by every remote source chunk in chunk-major order.  The
+    // optional padding boundary reuses an expert's existing tail padding to
+    // align one ready stage without increasing its GEMM tile count.
     opus::index_t stage_order_rank;
     opus::index_t stage_order_source_count;
     opus::index_t stage_order_chunks_per_source;
+    opus::index_t stage_order_pad_after_stage;
 
 };
 
@@ -2733,6 +2737,7 @@ struct MoeSortingMultiPhaseKernel_P23
         opus::index_t stage_tokens_per_source_packs;
         opus::mdiv stage_chunk_packs_mdiv;
         opus::mdiv stage_remote_sources_mdiv;
+        opus::index_t stage_pad_boundary_packs;
         // NOTE:
         // moe_buf_* is a 2d ws buffer used for the following fmoe kernel
         // arranged as row*col, where row=tokens(or local_token), col=interm_dim
@@ -2781,6 +2786,13 @@ struct MoeSortingMultiPhaseKernel_P23
             opus::mdiv{static_cast<uint32_t>(tokens_per_chunk / index_pack)};
         k.stage_remote_sources_mdiv = opus::mdiv{static_cast<uint32_t>(
             h.stage_order_rank >= 0 ? h.stage_order_source_count - 1 : 1)};
+        k.stage_pad_boundary_packs =
+            h.stage_order_pad_after_stage >= 0
+                ? k.stage_tokens_per_source_packs +
+                      h.stage_order_pad_after_stage *
+                          k.stage_remote_sources_mdiv.divisor *
+                          k.stage_chunk_packs_mdiv.divisor
+                : -1;
 
         k.moe_buf_interm_dim = h.moe_buf_interm_dim;
         k.moe_buf_elem_bytes = h.moe_buf_elem_bytes;
@@ -3030,6 +3042,7 @@ struct MoeSortingMultiPhaseKernel_P23
                 static_cast<const IndexType*>(kargs.p_local_expert_mask);
             IndexType* s                  = reinterpret_cast<IndexType*>(smem);
             MeshType* p_expert_mesh       = reinterpret_cast<MeshType*>(kargs.p_expert_mesh);
+            IndexType* p_expert_cumsum = reinterpret_cast<IndexType*>(kargs.p_expert_cumsum);
             IndexType* p_sorted_token_ids = reinterpret_cast<IndexType*>(kargs.p_sorted_token_ids);
             IndexType* p_expert_cumsum_smem = s + 4 + 2 * kBlockSize / opus::get_warp_size();
             const WeightType* p_weights     = static_cast<const WeightType*>(kargs.p_weights);
@@ -3074,6 +3087,34 @@ struct MoeSortingMultiPhaseKernel_P23
 
             for(int i = 0; i < loops; i++)
             {
+                if(kargs.stage_pad_boundary_packs >= 0 &&
+                   i * kBlockSize == kargs.stage_pad_boundary_packs)
+                {
+                    const int prefix_count = prev_cumsum;
+                    const int total_count  = p_expert_cumsum[eid];
+                    const int suffix_count = total_count - prefix_count;
+                    const int unit_size    = kargs.unit_size_mdiv.divisor;
+                    const int prefix_padded =
+                        kargs.unit_size_mdiv.div(prefix_count + unit_size - 1) * unit_size;
+                    const int suffix_padded =
+                        kargs.unit_size_mdiv.div(suffix_count + unit_size - 1) * unit_size;
+                    const int gap = prefix_padded + suffix_padded <= e_end - e_start
+                                        ? prefix_padded - prefix_count
+                                        : 0;
+                    for(int j = threadIdx.x; j < gap; j += kBlockSize)
+                    {
+#if OPUS_MOE_SORTING_MOCK_ID
+                        p_sorted_token_ids[e_start + prefix_count + j] =
+                            MOE_SORTING_MOCK_ID(tokens, kargs.topk_mdiv.divisor);
+#else
+                        p_sorted_token_ids[e_start + prefix_count + j] = tokens;
+#endif
+                        p_sorted_weights[e_start + prefix_count + j] =
+                            static_cast<WeightType>(0.0);
+                    }
+                    prev_cumsum += gap;
+                    __syncthreads();
+                }
                 int i_token_pack = i * kBlockSize + threadIdx.x;
                 const int physical_token_pack = impl::moe_sorting_stage_order_pack(
                     i_token_pack,
@@ -3181,6 +3222,43 @@ struct MoeSortingMultiPhaseKernel_P23
                             prev           = wave_id > i_w ? prev : 0; // mask out
                             cumsum += prev;
                         });
+                        const int boundary_thread =
+                            kargs.stage_pad_boundary_packs - i * kBlockSize;
+                        int internal_gap = 0;
+                        if(boundary_thread > 0 && boundary_thread < kBlockSize)
+                        {
+                            if(threadIdx.x == boundary_thread - 1)
+                                s[1] = cumsum;
+                            __syncthreads();
+                            const int prefix_count = prev_cumsum + s[1];
+                            const int total_count  = p_expert_cumsum[eid];
+                            const int suffix_count = total_count - prefix_count;
+                            const int unit_size    = kargs.unit_size_mdiv.divisor;
+                            const int prefix_padded =
+                                kargs.unit_size_mdiv.div(prefix_count + unit_size - 1) *
+                                unit_size;
+                            const int suffix_padded =
+                                kargs.unit_size_mdiv.div(suffix_count + unit_size - 1) *
+                                unit_size;
+                            internal_gap =
+                                prefix_padded + suffix_padded <= e_end - e_start
+                                    ? prefix_padded - prefix_count
+                                    : 0;
+                            for(int j = threadIdx.x; j < internal_gap; j += kBlockSize)
+                            {
+#if OPUS_MOE_SORTING_MOCK_ID
+                                p_sorted_token_ids[e_start + prefix_count + j] =
+                                    MOE_SORTING_MOCK_ID(tokens, kargs.topk_mdiv.divisor);
+#else
+                                p_sorted_token_ids[e_start + prefix_count + j] = tokens;
+#endif
+                                p_sorted_weights[e_start + prefix_count + j] =
+                                    static_cast<WeightType>(0.0);
+                            }
+                            __syncthreads();
+                            if(threadIdx.x >= boundary_thread)
+                                cumsum += internal_gap;
+                        }
                         cumsum += prev_cumsum; // add previous round cumsum
                         if(threadIdx.x == kBlockSize - 1)
                         {

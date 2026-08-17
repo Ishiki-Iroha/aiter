@@ -81,6 +81,16 @@ def all_gather_reg_limited_pair(
 
 
 @compile_ops("module_custom_all_reduce", develop=True)
+def custom_all_reduce_barrier(_fa: int) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
+def custom_all_reduce_barrier_after_ready(
+    _fa: int, ready: torch.Tensor, expected: int
+) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
 def all_gather_unreg(
     _fa: int,
     inp: torch.Tensor,

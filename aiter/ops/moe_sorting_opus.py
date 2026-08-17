@@ -38,4 +38,5 @@ def moe_sorting_opus_fwd(
     stage_order_rank: int = -1,
     stage_order_source_count: int = 1,
     stage_order_chunks_per_source: int = 1,
+    stage_order_pad_after_stage: int = -1,
 ) -> None: ...

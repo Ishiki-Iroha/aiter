@@ -185,6 +185,7 @@ def _moe_sorting_impl(
     stage_order_rank=-1,
     stage_order_source_count=1,
     stage_order_chunks_per_source=1,
+    stage_order_pad_after_stage=-1,
 ):
     device = topk_ids.device
     M, topk = topk_ids.shape
@@ -266,6 +267,7 @@ def _moe_sorting_impl(
             stage_order_rank,
             stage_order_source_count,
             stage_order_chunks_per_source,
+            stage_order_pad_after_stage,
         )
     else:
         aiter.moe_sorting_fwd(
@@ -357,6 +359,7 @@ def moe_sorting(
     stage_order_rank=-1,
     stage_order_source_count=1,
     stage_order_chunks_per_source=1,
+    stage_order_pad_after_stage=-1,
 ):
     if stage_order_rank >= 0:
         if flat or output_aux:
@@ -369,6 +372,10 @@ def moe_sorting(
             raise ValueError("invalid stage-order rank/source topology")
         if stage_order_chunks_per_source <= 0:
             raise ValueError("stage-order chunks must be positive")
+        if not -1 <= stage_order_pad_after_stage < stage_order_chunks_per_source:
+            raise ValueError("invalid stage-order padding boundary")
+    elif stage_order_pad_after_stage >= 0:
+        raise ValueError("stage-order padding requires stage ordering")
     if (
         not _USE_CK_MOE_SORTING
         and _USE_FLYDSL_MOE_SORTING
@@ -413,6 +420,7 @@ def moe_sorting(
             stage_order_rank=stage_order_rank,
             stage_order_source_count=stage_order_source_count,
             stage_order_chunks_per_source=stage_order_chunks_per_source,
+            stage_order_pad_after_stage=stage_order_pad_after_stage,
         )
     except Exception as e:
         logger.error(f"Error in moe_sorting: {e}")

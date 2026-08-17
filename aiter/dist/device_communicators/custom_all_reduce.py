@@ -1358,6 +1358,14 @@ class CustomAllreduce:
         )
         return out0, out1
 
+    def barrier(self):
+        ops.custom_all_reduce_barrier(self._ptr)
+
+    def barrier_after_ready(self, ready: torch.Tensor, expected: int):
+        ops.custom_all_reduce_barrier_after_ready(
+            self._ptr, ready, expected
+        )
+
     def all_gather_unreg(
         self, inp: torch.Tensor, out: torch.Tensor = None, dim: int = 0
     ):

@@ -29,6 +29,8 @@ os.environ.setdefault("AITER_CUSTOM_AR_MAX_SIZE", str(1024**3))
 
 import torch
 import torch.distributed as dist
+import triton
+import triton.language as tl
 
 from aiter import dtypes
 from aiter.dist.communication_op import tensor_model_parallel_all_gather
@@ -327,6 +329,9 @@ def prepare_stage1_route_metadata(
         stage_order_rank=stage_order_rank,
         stage_order_source_count=args.tp_size,
         stage_order_chunks_per_source=args.p2p_chunks_per_source,
+        stage_order_pad_after_stage=(
+            args.custom_ag_pad_ready_stage if stage_order_rank >= 0 else -1
+        ),
         accumulate=False,
     )
     del sorting_out
@@ -445,6 +450,163 @@ def reorder_metadata_by_ready_stage(
     )
 
 
+def pad_ready_stage_boundary(
+    args,
+    metadata,
+    hidden_scale: torch.Tensor,
+    *,
+    rank: int,
+    ready_stage: int,
+):
+    """Align one ready-stage boundary without adding expert GEMM tiles."""
+    (
+        sorted_ids,
+        sorted_weights,
+        sorted_expert_ids,
+        _num_valid_ids,
+        _scale_sorted,
+    ) = metadata
+    tile_experts = sorted_expert_ids.cpu().tolist()
+    expert_tile_counts = [0] * args.experts
+    for expert in tile_experts:
+        if 0 <= expert < args.experts:
+            expert_tile_counts[expert] += 1
+
+    ids_by_expert = []
+    weights_by_expert = []
+    padded_experts = []
+    row_base = 0
+    tokens_per_source = args.tokens // args.tp_size
+    invalid_id = torch.full(
+        (args.tile_m,),
+        args.tokens,
+        dtype=sorted_ids.dtype,
+        device=sorted_ids.device,
+    )
+    invalid_weight = torch.zeros(
+        args.tile_m,
+        dtype=sorted_weights.dtype,
+        device=sorted_weights.device,
+    )
+    for expert, tile_count in enumerate(expert_tile_counts):
+        row_count = tile_count * args.tile_m
+        expert_ids = sorted_ids[row_base : row_base + row_count]
+        expert_weights = sorted_weights[row_base : row_base + row_count]
+        row_base += row_count
+        if not row_count:
+            continue
+        logical = expert_ids & 0xFFFFFF
+        valid_count = int((logical < args.tokens).sum().item())
+        valid_ids = expert_ids[:valid_count]
+        valid_weights = expert_weights[:valid_count]
+        valid_logical = valid_ids & 0xFFFFFF
+        source = torch.div(
+            valid_logical,
+            tokens_per_source,
+            rounding_mode="floor",
+        )
+        source_local = valid_logical % tokens_per_source
+        tokens_per_chunk = tokens_per_source // args.p2p_chunks_per_source
+        chunk = torch.div(
+            source_local,
+            tokens_per_chunk,
+            rounding_mode="floor",
+        )
+        arrival_stage = torch.where(
+            source == rank,
+            torch.zeros_like(source),
+            chunk + 1,
+        )
+        prefix_count = int((arrival_stage <= ready_stage).sum().item())
+        suffix_count = valid_count - prefix_count
+        prefix_padded = (
+            (prefix_count + args.tile_m - 1) // args.tile_m * args.tile_m
+        )
+        suffix_padded = (
+            (suffix_count + args.tile_m - 1) // args.tile_m * args.tile_m
+        )
+        if prefix_padded + suffix_padded > row_count:
+            ids_by_expert.append(expert_ids)
+            weights_by_expert.append(expert_weights)
+            padded_experts.extend([expert] * tile_count)
+            continue
+        expert_parts = [valid_ids[:prefix_count]]
+        weight_parts = [valid_weights[:prefix_count]]
+        if prefix_padded > prefix_count:
+            expert_parts.append(invalid_id[: prefix_padded - prefix_count])
+            weight_parts.append(
+                invalid_weight[: prefix_padded - prefix_count]
+            )
+        expert_parts.append(valid_ids[prefix_count:])
+        weight_parts.append(valid_weights[prefix_count:])
+        if suffix_padded > suffix_count:
+            expert_parts.append(invalid_id[: suffix_padded - suffix_count])
+            weight_parts.append(
+                invalid_weight[: suffix_padded - suffix_count]
+            )
+        ids_by_expert.append(torch.cat(expert_parts))
+        weights_by_expert.append(torch.cat(weight_parts))
+        padded_experts.extend(
+            [expert] * ((prefix_padded + suffix_padded) // args.tile_m)
+        )
+
+    padded_ids = torch.cat(ids_by_expert)
+    padded_weights = torch.cat(weights_by_expert)
+    padded_valid_rows = padded_ids.numel()
+    capacity_tiles = sorted_expert_ids.numel()
+    valid_tiles = len(padded_experts)
+    if valid_tiles > capacity_tiles:
+        raise RuntimeError("ready-stage padding exceeded sort output capacity")
+    tail_tiles = capacity_tiles - valid_tiles
+    if tail_tiles:
+        tail_rows = tail_tiles * args.tile_m
+        padded_ids = torch.cat(
+            (
+                padded_ids,
+                torch.full(
+                    (tail_rows,),
+                    args.tokens,
+                    dtype=sorted_ids.dtype,
+                    device=sorted_ids.device,
+                ),
+            )
+        )
+        padded_weights = torch.cat(
+            (
+                padded_weights,
+                torch.zeros(
+                    tail_rows,
+                    dtype=sorted_weights.dtype,
+                    device=sorted_weights.device,
+                ),
+            )
+        )
+        padded_experts.extend([args.experts] * tail_tiles)
+    padded_ids = padded_ids.contiguous()
+    padded_weights = padded_weights.contiguous()
+    padded_expert_ids = torch.tensor(
+        padded_experts,
+        dtype=torch.int32,
+        device=sorted_ids.device,
+    )
+    padded_num_valid_ids = _num_valid_ids.clone()
+    padded_num_valid_ids[0] = padded_valid_rows
+    padded_scale = mxfp4_moe_sort_fwd(
+        hidden_scale,
+        sorted_ids=padded_ids,
+        num_valid_ids=padded_num_valid_ids,
+        token_num=args.tokens,
+        cols=args.hidden,
+    ).contiguous()
+    return (
+        padded_ids,
+        padded_weights,
+        padded_expert_ids,
+        padded_num_valid_ids,
+        padded_scale,
+    )
+
+
 def build_tile_source_masks(
     sorted_ids: torch.Tensor,
     tile_count: int,
@@ -480,6 +642,64 @@ def build_tile_source_masks(
     return masks.to(torch.int32).contiguous()
 
 
+@triton.jit
+def _build_tile_source_masks_kernel(
+    sorted_ids,
+    masks,
+    tokens,
+    sorted_count,
+    tokens_per_chunk,
+    TILE_M: tl.constexpr,
+):
+    tile = tl.program_id(0)
+    row = tile * TILE_M + tl.arange(0, TILE_M)
+    token_id = (
+        tl.load(sorted_ids + row, mask=row < sorted_count, other=tokens)
+        .to(tl.int32)
+        & 0xFFFFFF
+    )
+    valid = token_id < tokens
+    dependency = token_id // tokens_per_chunk
+    dependency = tl.where(valid, dependency, 0)
+    bits = tl.where(valid, 1 << dependency, 0)
+    mask = tl.reduce(bits, axis=0, combine_fn=_bitwise_or)
+    tl.store(masks + tile, mask)
+
+
+@triton.jit
+def _bitwise_or(left, right):
+    return left | right
+
+
+def build_tile_source_masks_fused(
+    sorted_ids: torch.Tensor,
+    tile_count: int,
+    *,
+    tile_m: int,
+    tokens: int,
+    tokens_per_source: int,
+    source_count: int,
+    chunks_per_source: int = 1,
+) -> torch.Tensor:
+    """Build live tile dependencies with one GPU kernel."""
+    dependency_count = source_count * chunks_per_source
+    if dependency_count > 32:
+        raise ValueError("tile dependency masks currently support at most 32 bits")
+    if tokens_per_source % chunks_per_source:
+        raise ValueError("tokens_per_source must divide evenly into chunks")
+    masks = torch.empty(tile_count, dtype=torch.int32, device=sorted_ids.device)
+    _build_tile_source_masks_kernel[(tile_count,)](
+        sorted_ids,
+        masks,
+        tokens,
+        sorted_ids.numel(),
+        tokens_per_source // chunks_per_source,
+        TILE_M=tile_m,
+        num_warps=1,
+    )
+    return masks
+
+
 def build_tile_source_schedule(
     tile_source_masks: torch.Tensor,
     tile_expert_ids: torch.Tensor,
@@ -508,6 +728,94 @@ def build_tile_source_schedule(
     invalid_key = torch.full_like(schedule_key, torch.iinfo(torch.int32).max)
     schedule_key = torch.where(valid_tile, schedule_key, invalid_key)
     return torch.argsort(schedule_key, stable=True).to(torch.int32).contiguous()
+
+
+@triton.jit
+def _build_tile_ready_stage_schedule_kernel(
+    tile_source_masks,
+    tile_expert_ids,
+    num_valid_ids,
+    tile_schedule,
+    stage_mask_0,
+    stage_mask_1,
+    stage_mask_2,
+    stage_mask_3,
+    stage_mask_4,
+    TILE_M: tl.constexpr,
+    EXPERTS: tl.constexpr,
+    STAGE_COUNT: tl.constexpr,
+    BLOCK: tl.constexpr,
+    TILE_COUNT: tl.constexpr,
+):
+    tile = tl.arange(0, BLOCK)
+    in_range = tile < TILE_COUNT
+    source_mask = tl.load(tile_source_masks + tile, mask=in_range, other=0)
+    expert = tl.load(tile_expert_ids + tile, mask=in_range, other=EXPERTS)
+    valid_rows = tl.load(num_valid_ids)
+    valid = in_range & (tile * TILE_M < valid_rows) & (expert < EXPERTS)
+    stage = tl.full((BLOCK,), STAGE_COUNT, tl.int32)
+    if STAGE_COUNT >= 5:
+        stage = tl.where(
+            (source_mask & stage_mask_4) == source_mask, 4, stage
+        )
+    if STAGE_COUNT >= 4:
+        stage = tl.where(
+            (source_mask & stage_mask_3) == source_mask, 3, stage
+        )
+    if STAGE_COUNT >= 3:
+        stage = tl.where(
+            (source_mask & stage_mask_2) == source_mask, 2, stage
+        )
+    if STAGE_COUNT >= 2:
+        stage = tl.where(
+            (source_mask & stage_mask_1) == source_mask, 1, stage
+        )
+    stage = tl.where((source_mask & stage_mask_0) == source_mask, 0, stage)
+    stage = tl.where(valid, stage, STAGE_COUNT)
+    bucket_offset = 0
+    for bucket in tl.static_range(0, STAGE_COUNT + 1):
+        member = in_range & (stage == bucket)
+        member_i32 = member.to(tl.int32)
+        position = tl.cumsum(member_i32, axis=0) - member_i32
+        count = tl.sum(member_i32, axis=0)
+        tl.store(
+            tile_schedule + bucket_offset + position,
+            tile,
+            mask=member,
+        )
+        bucket_offset += count
+
+
+def build_tile_ready_stage_schedule(
+    tile_source_masks: torch.Tensor,
+    tile_expert_ids: torch.Tensor,
+    num_valid_ids: torch.Tensor,
+    stage_ready_masks: tuple[int, ...],
+    *,
+    tile_m: int,
+    experts: int,
+) -> torch.Tensor:
+    """Stable stage-major schedule derived entirely from live device metadata."""
+    if not 1 <= len(stage_ready_masks) <= 5:
+        raise ValueError("ready-stage schedule currently supports 1 to 5 stages")
+    masks = tuple(signed_i32(mask) for mask in stage_ready_masks)
+    masks += (masks[-1],) * (5 - len(masks))
+    tile_schedule = torch.empty_like(tile_source_masks)
+    block = triton.next_power_of_2(tile_source_masks.numel())
+    _build_tile_ready_stage_schedule_kernel[(1,)](
+        tile_source_masks,
+        tile_expert_ids,
+        num_valid_ids,
+        tile_schedule,
+        *masks,
+        TILE_M=tile_m,
+        EXPERTS=experts,
+        STAGE_COUNT=len(stage_ready_masks),
+        BLOCK=block,
+        TILE_COUNT=tile_source_masks.numel(),
+        num_warps=8,
+    )
+    return tile_schedule
 
 
 def remap_metadata_to_chunk_major(
@@ -740,7 +1048,7 @@ def parse_args():
     parser.add_argument(
         "--ready-queue-workers",
         type=int,
-        default=84,
+        default=120,
         help="bounded dynamic GEMM workers per N tile",
     )
     parser.add_argument(
@@ -774,6 +1082,15 @@ def parse_args():
         "--custom-ag-route-stage-order",
         action="store_true",
         help="group rows inside each expert by local/chunk payload arrival stage",
+    )
+    parser.add_argument(
+        "--custom-ag-pad-ready-stage",
+        type=int,
+        default=-1,
+        help=(
+            "last arrival stage aligned to tile M without adding expert tiles; "
+            "negative disables padding"
+        ),
     )
     parser.add_argument(
         "--relay-prefetch-sources",
@@ -872,6 +1189,15 @@ def parse_args():
         parser.error("--p2p-blocks-per-source must be positive")
     if args.p2p_chunks_per_source <= 0:
         parser.error("--p2p-chunks-per-source must be positive")
+    if args.custom_ag_pad_ready_stage >= args.p2p_chunks_per_source:
+        parser.error("--custom-ag-pad-ready-stage must precede the final chunk")
+    if (
+        args.custom_ag_pad_ready_stage >= 0
+        and not args.custom_ag_route_stage_order
+    ):
+        parser.error(
+            "--custom-ag-pad-ready-stage requires --custom-ag-route-stage-order"
+        )
     if args.gemm_reserved_cus < 0:
         parser.error("--gemm-reserved-cus must be non-negative")
     if args.k_fly_blocks <= 0:
@@ -996,6 +1322,7 @@ def main():
         "gemm1_custom_ag_chunk_queue_quant_qs_transport",
         "gemm1_custom_ag_chunk_queue_quant_qs_lds_consume",
         "gemm1_custom_ag_chunk_queue_quant_qs_direct_consume",
+        "gemm1_custom_ag_chunk_queue_quant_qs_direct_route_consume",
         "custom_ag_chunk_queue_qs_lds_g",
         "custom_ag_chunk_queue_g",
     }
@@ -1006,6 +1333,7 @@ def main():
         "gemm1_custom_ag_chunk_queue_quant_qs_transport",
         "gemm1_custom_ag_chunk_queue_quant_qs_lds_consume",
         "gemm1_custom_ag_chunk_queue_quant_qs_direct_consume",
+        "gemm1_custom_ag_chunk_queue_quant_qs_direct_route_consume",
         "custom_ag_chunk_queue_qs_lds_g",
         "custom_ag_chunk_queue_g",
     }
@@ -1173,6 +1501,20 @@ def main():
                     rank=rank,
                     topk_ids=global_ids_ref,
                 )
+                if args.custom_ag_pad_ready_stage >= 0:
+                    global_metadata = pad_ready_stage_boundary(
+                        args,
+                        global_metadata,
+                        global_scale_ref,
+                        rank=rank,
+                        ready_stage=args.custom_ag_pad_ready_stage,
+                    )
+                    log_stage(
+                        rank,
+                        "ready-stage padding valid/capacity tiles="
+                        f"{int(global_metadata[3][0].item()) // args.tile_m}/"
+                        f"{global_metadata[2].numel()}",
+                    )
                 reordered_stage1 = run_stage1_compute(
                     args, global_q_ref, w1, w1_scale, global_metadata
                 )
@@ -2972,6 +3314,43 @@ def main():
             )
             current.wait_stream(custom_ag_stream)
 
+        def run_gemm1_custom_ag_chunk_queue_quant_qs_direct_route_consume():
+            live_route = prepare_stage1_route_metadata(
+                args,
+                global_ids_ref,
+                global_weights_ref,
+                stage_order_rank=rank,
+            )
+            per_1x32_mx_quant_fp8_chunk_major_out(
+                hidden,
+                custom_ag_chunk_dst,
+                custom_ag_scale_chunk_dst,
+                rank=rank,
+                source_count=args.tp_size,
+                chunks_per_source=args.p2p_chunks_per_source,
+            )
+            current = start_custom_ag_chunk_qs(direct=True)
+            holders[
+                "gemm1_custom_ag_chunk_queue_quant_qs_direct_route_consume"
+            ] = run_stage1_compute(
+                args,
+                custom_ag_chunk_dst,
+                w1,
+                w1_scale,
+                (*live_route, custom_ag_scale_chunk_dst),
+                source_ready=custom_ag_ready,
+                tile_source_masks=tile_source_masks,
+                tile_schedule=custom_ag_eligible_schedule,
+                source_work_queue=source_work_queue,
+                chunk_major_a=True,
+                raw_chunk_major_scale=True,
+                eligible_queue=True,
+                queue_stage_counts=custom_ag_eligible_stage_work_counts,
+                queue_stage_masks=custom_ag_eligible_stage_ready_masks,
+                source_work_count=custom_ag_eligible_work_count,
+            )
+            current.wait_stream(custom_ag_stream)
+
         def run_custom_ag_chunk_queue_qs_lds_g():
             custom_ag_g_ready.fill_(
                 signed_i32((1 << dependency_count) - 1)
@@ -3488,6 +3867,9 @@ def main():
                 "gemm1_custom_ag_chunk_queue_quant_qs_direct_consume": (
                     run_gemm1_custom_ag_chunk_queue_quant_qs_direct_consume
                 ),
+                "gemm1_custom_ag_chunk_queue_quant_qs_direct_route_consume": (
+                    run_gemm1_custom_ag_chunk_queue_quant_qs_direct_route_consume
+                ),
                 "custom_ag_chunk_queue_qs_lds_g": (
                     run_custom_ag_chunk_queue_qs_lds_g
                 ),
@@ -3528,6 +3910,7 @@ def main():
                 "gemm1_custom_ag_chunk_queue_quant_qs_transport",
                 "gemm1_custom_ag_chunk_queue_quant_qs_lds_consume",
                 "gemm1_custom_ag_chunk_queue_quant_qs_direct_consume",
+                "gemm1_custom_ag_chunk_queue_quant_qs_direct_route_consume",
                 "custom_ag_chunk_queue_qs_lds_g",
             }
             if chunk_ag_metrics.intersection(selected_custom_ag_metrics):
@@ -3562,6 +3945,7 @@ def main():
                 "gemm1_custom_ag_chunk_queue_quant_qs_transport",
                 "gemm1_custom_ag_chunk_queue_quant_qs_lds_consume",
                 "gemm1_custom_ag_chunk_queue_quant_qs_direct_consume",
+                "gemm1_custom_ag_chunk_queue_quant_qs_direct_route_consume",
                 "custom_ag_chunk_queue_qs_lds_g",
             }
             if qs_metrics.intersection(selected_custom_ag_metrics):
@@ -3603,6 +3987,7 @@ def main():
                 "gemm1_custom_ag_chunk_queue_quant_qs_transport",
                 "gemm1_custom_ag_chunk_queue_quant_qs_lds_consume",
                 "gemm1_custom_ag_chunk_queue_quant_qs_direct_consume",
+                "gemm1_custom_ag_chunk_queue_quant_qs_direct_route_consume",
                 "custom_ag_chunk_queue_qs_lds_g",
             }.intersection(selected_custom_ag_metrics):
                 correctness[f"{name}_output_byte_mismatches"] = int(
@@ -3953,6 +4338,9 @@ def main():
                 gemm1_custom_ag_chunk_queue_quant_qs_direct_consume=(
                     run_gemm1_custom_ag_chunk_queue_quant_qs_direct_consume
                 ),
+                gemm1_custom_ag_chunk_queue_quant_qs_direct_route_consume=(
+                    run_gemm1_custom_ag_chunk_queue_quant_qs_direct_route_consume
+                ),
                 custom_ag_chunk_queue_qs_lds_g=(
                     run_custom_ag_chunk_queue_qs_lds_g
                 ),
@@ -4046,8 +4434,16 @@ def main():
                     timer(graphs[name], args.iterations, group, world)
                 )
 
-        direct_replay_metric = (
-            "gemm1_custom_ag_chunk_queue_quant_qs_direct_consume"
+        direct_replay_metric = next(
+            (
+                name
+                for name in (
+                    "gemm1_custom_ag_chunk_queue_quant_qs_direct_route_consume",
+                    "gemm1_custom_ag_chunk_queue_quant_qs_direct_consume",
+                )
+                if name in graphs
+            ),
+            "gemm1_custom_ag_chunk_queue_quant_qs_direct_consume",
         )
         direct_replay_q_ref = global_q_ref
         direct_replay_scale_ref = global_scale_ref
@@ -4265,6 +4661,9 @@ def main():
                 ),
                 "custom_ag_route_stage_order": (
                     args.custom_ag_route_stage_order
+                ),
+                "custom_ag_pad_ready_stage": (
+                    args.custom_ag_pad_ready_stage
                 ),
                 "custom_ag_eligible_stage_work_counts": (
                     custom_ag_eligible_stage_work_counts
