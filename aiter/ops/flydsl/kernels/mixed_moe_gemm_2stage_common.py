@@ -158,6 +158,7 @@ def compile_mixed_moe_gemm1_common(
     v2_output_layout: bool = False,
     source_ready_wait: bool = False,
     source_ready_chunk_major_a: bool = False,
+    source_ready_chunk_major_scale: bool = False,
     source_ready_source_count: int = 1,
     source_ready_chunks_per_source: int = 1,
     source_ready_k_batch_wait: bool = False,
@@ -246,6 +247,12 @@ def compile_mixed_moe_gemm1_common(
     pack_N = min(2, n_per_wave // 16)
     pack_K = 2
     scale_mn_pack = 2
+    if source_ready_chunk_major_scale and (
+        not source_ready_chunk_major_a or a_scale_one
+    ):
+        raise ValueError(
+            "chunk-major raw A-scale requires chunk-major A and real A scales"
+        )
     elem_bytes = 1
     a_elem_bytes = 1
     b_elem_bytes = 1
@@ -379,6 +386,7 @@ def compile_mixed_moe_gemm1_common(
         if source_ready_chunk_major_a
         else ""
     )
+    chunk_major_scale_tag = "_cmslds" if source_ready_chunk_major_scale else ""
     k_ready_tag = f"_kr{k_batch}" if source_ready_k_batch_wait else ""
     k_major_tag = f"_km{k_batch}" if source_ready_k_major_a else ""
     k_chunk_tag = (
@@ -405,7 +413,7 @@ def compile_mixed_moe_gemm1_common(
     kernel_version = 46
     module_name = (
         f"mfma_moe1_silu_mul_a{a_dtype}_w{b_dtype}_{out_s}"
-        f"_t{tile_m}x{tile_n}x{tile_k}_pm{persist_m}{fp4q_tag}{fp8q_tag}{sort_tag}{async_tag}{sk_tag}{kw_tag}{go_tag}{gui_tag}{as1_tag}{xcd_tag}{act_tag}{v2out_tag}{chunk_major_tag}{k_ready_tag}{k_major_tag}{k_chunk_tag}{ready_queue_tag}{eligible_queue_tag}{heterogeneous_tag}_v{kernel_version}"
+        f"_t{tile_m}x{tile_n}x{tile_k}_pm{persist_m}{fp4q_tag}{fp8q_tag}{sort_tag}{async_tag}{sk_tag}{kw_tag}{go_tag}{gui_tag}{as1_tag}{xcd_tag}{act_tag}{v2out_tag}{chunk_major_tag}{chunk_major_scale_tag}{k_ready_tag}{k_major_tag}{k_chunk_tag}{ready_queue_tag}{eligible_queue_tag}{heterogeneous_tag}_v{kernel_version}"
     ).replace("-", "_")
 
     cshuffle_elem_bytes = 4 if need_quant else (4 if out_is_f32 else 2)
@@ -415,11 +423,16 @@ def compile_mixed_moe_gemm1_common(
         cshuffle_elem_bytes * int(tile_m) * int(tile_n) if _use_cshuffle_epilog else 0
     )
     lds_tid_bytes = int(tile_m) * 4
+    raw_a_scale_lds_bytes = (
+        int(tile_m) * (int(model_dim) // 32)
+        if source_ready_chunk_major_scale
+        else 0
+    )
     input_elems = single_x_bytes if a_elem_bytes == 1 else (single_x_bytes // 2)
 
     GLOBAL_ALIGN = 1024
     std_pong = max(x_region_bytes, lds_out_bytes) + lds_tid_bytes
-    std_ping = x_region_bytes
+    std_ping = x_region_bytes + raw_a_scale_lds_bytes
     std_pong_aligned = allocator_pong._align(std_pong, 128)
     std_total = allocator_pong._align(
         std_pong_aligned, GLOBAL_ALIGN
@@ -452,6 +465,8 @@ def compile_mixed_moe_gemm1_common(
 
     lds_ping_offset = allocator_ping._align(allocator_ping.ptr, 16)
     allocator_ping.ptr = lds_ping_offset + ping_buffer_bytes
+    lds_a_scale_offset_ping = allocator_ping._align(allocator_ping.ptr, 16)
+    allocator_ping.ptr = lds_a_scale_offset_ping + raw_a_scale_lds_bytes
 
     if waves_per_eu is not None and waves_per_eu >= 1:
         total_cu_lds = 160 * 1024
@@ -708,6 +723,21 @@ def compile_mixed_moe_gemm1_common(
             lds_x_ping = SmemPtr(
                 base_ptr_ping, lds_ping_offset, x_lds_elem(), shape=(input_elems,)
             ).get()
+            lds_a_scale_i32 = None
+            lds_a_scale_i8 = None
+            if const_expr(source_ready_chunk_major_scale):
+                lds_a_scale_i32 = SmemPtr(
+                    base_ptr_ping,
+                    lds_a_scale_offset_ping,
+                    T.i32,
+                    shape=(raw_a_scale_lds_bytes // 4,),
+                ).get()
+                lds_a_scale_i8 = SmemPtr(
+                    base_ptr_ping,
+                    lds_a_scale_offset_ping,
+                    T.i8,
+                    shape=(raw_a_scale_lds_bytes,),
+                ).get()
             lds_out_elem_type = (
                 T.f32 if need_quant else (T.bf16 if out_is_bf16 else T.f16)
             )
@@ -762,11 +792,14 @@ def compile_mixed_moe_gemm1_common(
             if const_expr(not a_scale_one):
                 c32 = arith.constant(32, index=True)
                 kblk = k_in // c32
-                scale_rows = (
-                    (sorted_m + arith.constant(31, index=True))
-                    // arith.constant(32, index=True)
-                    * arith.constant(32, index=True)
-                )
+                if const_expr(source_ready_chunk_major_scale):
+                    scale_rows = tokens_in
+                else:
+                    scale_rows = (
+                        (sorted_m + arith.constant(31, index=True))
+                        // arith.constant(32, index=True)
+                        * arith.constant(32, index=True)
+                    )
                 sx_nbytes_idx = scale_rows * kblk
                 sx_nbytes_i32 = arith.index_cast(T.i32, sx_nbytes_idx)
                 sx_rsrc = ptr_buffer_resource(arg_scale_x, sx_nbytes_i32)
@@ -1299,6 +1332,117 @@ def compile_mixed_moe_gemm1_common(
                     else:
                         x_row_base_div4.append(t_idx * c_k_div4)
 
+                raw_scale_cols = model_dim // 32
+                raw_scale_segments_per_row = raw_scale_cols // 16
+                raw_scale_segments = tile_m * raw_scale_segments_per_row
+                raw_scale_loads_per_thread = (
+                    raw_scale_segments + total_threads - 1
+                ) // total_threads
+
+                def stage_raw_a_scale_to_lds():
+                    for load_i in range_constexpr(raw_scale_loads_per_thread):
+                        linear = tx + arith.constant(
+                            load_i * total_threads, index=True
+                        )
+                        in_range = arith.cmpi(
+                            CmpIPredicate.ult,
+                            linear,
+                            arith.constant(raw_scale_segments, index=True),
+                        )
+                        load_if = scf.IfOp(in_range)
+                        with ir.InsertionPoint(load_if.then_block):
+                            row_local = linear // arith.constant(
+                                raw_scale_segments_per_row, index=True
+                            )
+                            segment = linear % arith.constant(
+                                raw_scale_segments_per_row, index=True
+                            )
+                            fused = buffer_ops.buffer_load(
+                                sorted_rsrc,
+                                bx_m + row_local,
+                                vec_width=1,
+                                dtype=T.i32,
+                            )
+                            token = arith.andi(fused, mask24)
+                            valid = arith.cmpi(
+                                CmpIPredicate.ult, token, tokens_i32
+                            )
+                            token_safe = arith.select(
+                                valid, token, arith.constant(0, type=T.i32)
+                            )
+                            sources = arith.constant(
+                                source_ready_source_count, type=T.i32
+                            )
+                            chunks = arith.constant(
+                                source_ready_chunks_per_source, type=T.i32
+                            )
+                            tokens_per_source = arith.divui(
+                                arith.unwrap(tokens_i32), arith.unwrap(sources)
+                            )
+                            tokens_per_chunk = arith.divui(
+                                tokens_per_source, arith.unwrap(chunks)
+                            )
+                            source = arith.divui(
+                                arith.unwrap(token_safe), tokens_per_source
+                            )
+                            local = arith.remui(
+                                arith.unwrap(token_safe), tokens_per_source
+                            )
+                            chunk = arith.divui(local, tokens_per_chunk)
+                            chunk_offset = arith.remui(local, tokens_per_chunk)
+                            physical = arith.addi(
+                                arith.muli(
+                                    arith.addi(
+                                        arith.muli(chunk, arith.unwrap(sources)),
+                                        source,
+                                    ),
+                                    tokens_per_chunk,
+                                ),
+                                chunk_offset,
+                            )
+                            byte_offset = arith.addi(
+                                arith.muli(
+                                    physical,
+                                    arith.constant(raw_scale_cols, type=T.i32),
+                                ),
+                                arith.index_cast(
+                                    T.i32,
+                                    segment * arith.constant(16, index=True),
+                                ),
+                            )
+                            raw = buffer_ops.buffer_load(
+                                sx_rsrc,
+                                arith.divui(
+                                    arith.unwrap(byte_offset),
+                                    arith.constant(4, type=T.i32),
+                                ),
+                                vec_width=4,
+                                dtype=T.i32,
+                                cache_modifier=0,
+                            )
+                            raw_words = []
+                            for word_i in range_constexpr(4):
+                                raw_word = vector.extract(
+                                    raw,
+                                    static_position=[word_i],
+                                    dynamic_position=[],
+                                )
+                                raw_words.append(
+                                    arith.select(
+                                        valid,
+                                        raw_word,
+                                        arith.constant(0, type=T.i32),
+                                    )
+                                )
+                            raw_vec = vector.from_elements(
+                                T.vec(4, T.i32), raw_words
+                            )
+                            vector.store(
+                                raw_vec,
+                                lds_a_scale_i32,
+                                [linear * arith.constant(4, index=True)],
+                            )
+                            scf.YieldOp([])
                 def load_x_tile(base_k):
                     if const_expr(source_ready_k_major_a):
                         k_batch_idx = base_k // arith.constant(
@@ -1524,6 +1668,56 @@ def compile_mixed_moe_gemm1_common(
                     lane_div_16 * layout_b_scale.stride_klane + lane_mod_16
                 )
 
+                def load_raw_a_scale_word(mi_p: int, word_offset):
+                    word_idx = arith.index_cast(
+                        T.i32, scale_lane_elem + word_offset
+                    )
+                    row_lo = (
+                        arith.constant(mi_p * 32, type=T.i32)
+                        + arith.andi(word_idx, arith.constant(15, type=T.i32))
+                    )
+                    row_hi = row_lo + arith.constant(16, type=T.i32)
+                    tmp = arith.shrui(word_idx, arith.constant(4, type=T.i32))
+                    col_lo = arith.addi(
+                        arith.shli(
+                            arith.shrui(tmp, arith.constant(2, type=T.i32)),
+                            arith.constant(3, type=T.i32),
+                        ),
+                        arith.andi(tmp, arith.constant(3, type=T.i32)),
+                    )
+                    col_hi = col_lo + arith.constant(4, type=T.i32)
+
+                    def load_byte(row, col):
+                        offset = arith.addi(
+                            arith.muli(
+                                row,
+                                arith.constant(raw_scale_cols, type=T.i32),
+                            ),
+                            col,
+                        )
+                        return arith.extui(
+                            T.i32,
+                            memref.load(
+                                lds_a_scale_i8,
+                                [arith.index_cast(ir.IndexType.get(), offset)],
+                            ),
+                        )
+
+                    lo0 = load_byte(row_lo, col_lo)
+                    hi0 = load_byte(row_hi, col_lo)
+                    lo1 = load_byte(row_lo, col_hi)
+                    hi1 = load_byte(row_hi, col_hi)
+                    return arith.ori(
+                        arith.ori(
+                            lo0,
+                            arith.shli(hi0, arith.constant(8, type=T.i32)),
+                        ),
+                        arith.ori(
+                            arith.shli(lo1, arith.constant(16, type=T.i32)),
+                            arith.shli(hi1, arith.constant(24, type=T.i32)),
+                        ),
+                    )
+
                 gate_scale_bases = []
                 up_scale_bases = []
                 for ni in range_constexpr(num_acc_n_packed):
@@ -1618,13 +1812,16 @@ def compile_mixed_moe_gemm1_common(
                             if const_expr(a_scale_one):
                                 a_scale_tile.append(as1_vec)
                             else:
-                                s = buffer_ops.buffer_load(
-                                    sx_rsrc,
-                                    a_scale_bases[mi] + k_off,
-                                    vec_width=1,
-                                    dtype=T.i32,
-                                    cache_modifier=0,
-                                )
+                                if const_expr(source_ready_chunk_major_scale):
+                                    s = load_raw_a_scale_word(mi, k_off)
+                                else:
+                                    s = buffer_ops.buffer_load(
+                                        sx_rsrc,
+                                        a_scale_bases[mi] + k_off,
+                                        vec_width=1,
+                                        dtype=T.i32,
+                                        cache_modifier=0,
+                                    )
                                 s = rearrange_a_scale(s)
                                 a_scale_tile.append(
                                     vector.from_elements(T.vec(1, T.i32), [s])
@@ -2154,13 +2351,20 @@ def compile_mixed_moe_gemm1_common(
                                     if const_expr(a_scale_one):
                                         new_as_list.append(as1_const)
                                     else:
-                                        raw_as = buffer_ops.buffer_load(
-                                            sx_rsrc,
-                                            a_scale_bases[mi_p] + ku_off,
-                                            vec_width=1,
-                                            dtype=T.i32,
-                                            cache_modifier=0,
-                                        )
+                                        if const_expr(
+                                            source_ready_chunk_major_scale
+                                        ):
+                                            raw_as = load_raw_a_scale_word(
+                                                mi_p, ku_off
+                                            )
+                                        else:
+                                            raw_as = buffer_ops.buffer_load(
+                                                sx_rsrc,
+                                                a_scale_bases[mi_p] + ku_off,
+                                                vec_width=1,
+                                                dtype=T.i32,
+                                                cache_modifier=0,
+                                            )
                                         new_as_list.append(rearrange_a_scale(raw_as))
                                 for gs_ni in range_constexpr(num_acc_n_packed):
                                     gs_raw = buffer_ops.buffer_load(
@@ -2323,6 +2527,11 @@ def compile_mixed_moe_gemm1_common(
                     x_regs0 = load_x_tile(k0)
                     store_x_tile_to_lds(x_regs0, body_lds_x_pong)
                 rocdl.sched_barrier(0)
+                if const_expr(source_ready_chunk_major_scale):
+                    stage_raw_a_scale_to_lds()
+                    rocdl.s_waitcnt(0)
+                    barrier()
+                    rocdl.sched_barrier(0)
                 k0_scale = body_k_base_idx // arith.constant(pack_K * 128, index=True)
                 a_scale_pong, gate_bs_pong, up_bs_pong = prefetch_ab_scale_tile(
                     k0_scale
@@ -3644,6 +3853,7 @@ def compile_mixed_moe_gemm1_common(
         v2_output_layout,
         source_ready_wait,
         source_ready_chunk_major_a,
+        source_ready_chunk_major_scale,
         source_ready_source_count,
         source_ready_chunks_per_source,
         source_ready_k_batch_wait,

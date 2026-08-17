@@ -191,6 +191,58 @@ static void _all_gather(fptr_t _fa, void* inp, void* out,
     }
 }
 
+static void _all_gather_pair(fptr_t _fa,
+                             void* inp0,
+                             void* out0,
+                             int64_t size0,
+                             void* inp1,
+                             void* out1,
+                             int64_t size1,
+                             AiterDtype dtype,
+                             int block_limit)
+{
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto fa            = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    switch(dtype)
+    {
+    case AITER_DTYPE_fp32:
+        fa->dispatchAllGatherPair<opus::fp32_t>(stream,
+                                                reinterpret_cast<opus::fp32_t*>(inp0),
+                                                reinterpret_cast<opus::fp32_t*>(out0),
+                                                size0,
+                                                reinterpret_cast<opus::fp32_t*>(inp1),
+                                                reinterpret_cast<opus::fp32_t*>(out1),
+                                                size1,
+                                                block_limit);
+        break;
+    case AITER_DTYPE_fp16:
+        fa->dispatchAllGatherPair<opus::fp16_t>(stream,
+                                                reinterpret_cast<opus::fp16_t*>(inp0),
+                                                reinterpret_cast<opus::fp16_t*>(out0),
+                                                size0,
+                                                reinterpret_cast<opus::fp16_t*>(inp1),
+                                                reinterpret_cast<opus::fp16_t*>(out1),
+                                                size1,
+                                                block_limit);
+        break;
+#if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
+    case AITER_DTYPE_bf16:
+        fa->dispatchAllGatherPair<opus::bf16_t>(stream,
+                                                reinterpret_cast<opus::bf16_t*>(inp0),
+                                                reinterpret_cast<opus::bf16_t*>(out0),
+                                                size0,
+                                                reinterpret_cast<opus::bf16_t*>(inp1),
+                                                reinterpret_cast<opus::bf16_t*>(out1),
+                                                size1,
+                                                block_limit);
+        break;
+#endif
+    default:
+        throw std::runtime_error(
+            "paired custom all-gather only supports float32, float16 and bfloat16");
+    }
+}
+
 static void _fused_allreduce_rmsnorm(fptr_t _fa,
                                      void* inp, void* residual_inp,
                                      void* residual_out, void* out,
@@ -519,6 +571,33 @@ void all_gather_reg_limited(fptr_t _fa,
     int64_t last_dim_size = inp.size(-1);
     _all_gather(_fa, inp.data_ptr(), out.data_ptr(), inp.numel(), inp.dtype(),
                 last_dim_size, dim, static_cast<int>(block_limit));
+}
+
+void all_gather_reg_limited_pair(fptr_t _fa,
+                                 const aiter_tensor_t& inp0,
+                                 const aiter_tensor_t& out0,
+                                 const aiter_tensor_t& inp1,
+                                 const aiter_tensor_t& out1,
+                                 int64_t dim,
+                                 int64_t block_limit)
+{
+    if(block_limit <= 0 || block_limit > aiter::kSignalMaxBlocks)
+        throw std::runtime_error("paired all-gather block limit must be in [1, 128]");
+    if(dim != 0)
+        throw std::runtime_error("paired all-gather currently supports dim=0 only");
+    if(inp0.dtype() != inp1.dtype() || inp0.dtype() != out0.dtype() ||
+       inp0.dtype() != out1.dtype())
+        throw std::runtime_error("paired all-gather tensors must have one common dtype");
+    HipDeviceGuard device_guard(inp0.device_id);
+    _all_gather_pair(_fa,
+                     inp0.data_ptr(),
+                     out0.data_ptr(),
+                     inp0.numel(),
+                     inp1.data_ptr(),
+                     out1.data_ptr(),
+                     inp1.numel(),
+                     inp0.dtype(),
+                     static_cast<int>(block_limit));
 }
 
 void all_gather_unreg(fptr_t _fa,

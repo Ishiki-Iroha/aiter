@@ -172,6 +172,175 @@ def per_1x32_mx_quant_out(x, y, scale, quant_mode="fp4", stream=None):
     return y, scale
 
 
+@functools.cache
+def build_per_1x32_mx_quant_fp8_chunk_major_module(
+    n: int,
+    source_count: int,
+    chunks_per_source: int,
+):
+    """Build FP8 quant that writes one rank directly into chunk-major AG slots."""
+    scale_n = n // GROUP
+
+    @flyc.kernel(
+        name=(
+            f"per_1x32_mx_quant_fp8_chunk_major_n{n}"
+            f"_s{source_count}x{chunks_per_source}_v1"
+        )
+    )
+    def quant_kernel(
+        x: fx.Tensor,
+        y: fx.Tensor,
+        scale: fx.Tensor,
+        m: fx.Int32,
+        rank: fx.Int32,
+    ):
+        in_rsrc = buffer_ops.create_buffer_resource(x, max_size=True)
+        out_rsrc = buffer_ops.create_buffer_resource(y, max_size=True)
+        scale_rsrc = buffer_ops.create_buffer_resource(scale, max_size=True)
+        group_id = fx.block_idx.x * fx.Int32(BLOCK) + fx.thread_idx.x
+        local_groups = m * fx.Int32(scale_n)
+        if group_id < local_groups:
+            local_row = group_id // fx.Int32(scale_n)
+            scale_col = group_id % fx.Int32(scale_n)
+            tokens_per_chunk = m // fx.Int32(chunks_per_source)
+            chunk = local_row // tokens_per_chunk
+            chunk_offset = local_row % tokens_per_chunk
+            physical_row = (
+                (chunk * fx.Int32(source_count) + rank) * tokens_per_chunk
+                + chunk_offset
+            )
+            physical_group = physical_row * fx.Int32(scale_n) + scale_col
+
+            in_dw = group_id * fx.Int32(GROUP * 2 // 4)
+            act = []
+            local_max = fx.Float32(1e-10)
+            for chunk_i in range_constexpr(GROUP // 8):
+                raw = buffer_ops.buffer_load(
+                    in_rsrc,
+                    in_dw + fx.Int32(chunk_i * 4),
+                    vec_width=4,
+                    dtype=T.i32,
+                )
+                values = fx.Vector(raw).bitcast(fx.BFloat16).to(fx.Float32)
+                local_max = local_max.maximumf(
+                    fmath.absf(values).reduce(ReductionOp.MAX)
+                )
+                for elem in range_constexpr(8):
+                    act.append(values[elem])
+
+            working = (
+                local_max
+                * fx.Int32(_FP8_E4M3_INV_MAX_POS_BITS).bitcast(fx.Float32)
+            ).bitcast(fx.Int32)
+            mantissa = working & fx.Int32(0x7FFFFF)
+            biased_exp = (working >> fx.Int32(23)) & fx.Int32(0xFF)
+            e8m0 = (mantissa != fx.Int32(0)).select(
+                biased_exp + fx.Int32(1), biased_exp
+            )
+            e8m0 = (e8m0 > fx.Int32(255)).select(fx.Int32(255), e8m0)
+            buffer_ops.buffer_store(
+                e8m0.to(fx.Uint8),
+                scale_rsrc,
+                physical_group,
+                offset_is_bytes=True,
+            )
+
+            quant_scale = ((fx.Int32(254) - e8m0) << fx.Int32(23)).bitcast(
+                fx.Float32
+            )
+            out_dw = physical_group * fx.Int32(GROUP // 4)
+            scaled = [act[k] * quant_scale for k in range_constexpr(GROUP)]
+            for half in range_constexpr(2):
+                words = []
+                for word in range_constexpr(4):
+                    base = (half * 4 + word) * 4
+                    packed = rocdl.cvt_pk_fp8_f32(
+                        T.i32,
+                        scaled[base],
+                        scaled[base + 1],
+                        fx.Int32(0),
+                        0,
+                    )
+                    packed = rocdl.cvt_pk_fp8_f32(
+                        T.i32,
+                        scaled[base + 2],
+                        scaled[base + 3],
+                        packed,
+                        1,
+                    )
+                    words.append(packed)
+                buffer_ops.buffer_store(
+                    fx.Vector.from_elements(words, fx.Int32),
+                    out_rsrc,
+                    out_dw + fx.Int32(half * 4),
+                )
+
+    @flyc.jit
+    def launch(
+        x: fx.Tensor,
+        y: fx.Tensor,
+        scale: fx.Tensor,
+        m: fx.Int32,
+        rank: fx.Int32,
+        grid_blocks: fx.Int32,
+        stream: fx.Stream,
+    ):
+        quant_kernel(x, y, scale, m, rank).launch(
+            grid=(fx.Int64(grid_blocks), 1, 1),
+            block=(BLOCK, 1, 1),
+            stream=stream,
+        )
+
+    return launch
+
+
+def per_1x32_mx_quant_fp8_chunk_major_out(
+    x,
+    y,
+    scale,
+    *,
+    rank: int,
+    source_count: int,
+    chunks_per_source: int,
+    stream=None,
+):
+    """Quantize local BF16 rows directly into this rank's chunk-major slots."""
+    if x.dtype != torch.bfloat16 or x.ndim != 2 or x.shape[1] % GROUP:
+        raise ValueError("chunk-major quant input must be BF16 [M, N]")
+    m, n = map(int, x.shape)
+    source_count = int(source_count)
+    chunks_per_source = int(chunks_per_source)
+    rank = int(rank)
+    if not 0 <= rank < source_count or m % chunks_per_source:
+        raise ValueError("chunk-major quant rank/chunk geometry is invalid")
+    if y.element_size() != 1 or y.numel() != m * source_count * n:
+        raise ValueError("chunk-major FP8 destination has the wrong size")
+    if scale.element_size() != 1 or scale.numel() != (
+        m * source_count * (n // GROUP)
+    ):
+        raise ValueError("chunk-major scale destination has the wrong size")
+    if not x.is_contiguous() or not y.is_contiguous() or not scale.is_contiguous():
+        raise ValueError("chunk-major quant tensors must be contiguous")
+    if x.device != y.device or x.device != scale.device:
+        raise ValueError("chunk-major quant tensors must share one device")
+    if stream is None:
+        stream = torch.cuda.current_stream(x.device)
+    launcher = build_per_1x32_mx_quant_fp8_chunk_major_module(
+        n, source_count, chunks_per_source
+    )
+    grid_blocks = (m * (n // GROUP) + BLOCK - 1) // BLOCK
+    launcher(
+        x,
+        y.view(torch.uint8),
+        scale.view(torch.uint8),
+        m,
+        rank,
+        grid_blocks,
+        stream=fx.Stream(stream),
+    )
+    return y, scale
+
+
 def per_1x32_mx_quant(x, quant_mode="fp4", stream=None):
     """Quantize BF16 rows to MXFP4 or MXFP8 payloads with E8M0 scales."""
     assert x.dtype == torch.bfloat16, f"x must be bf16, got {x.dtype}"

@@ -35,4 +35,7 @@ def moe_sorting_opus_fwd(
     local_topk_ids: torch.Tensor | None = None,
     m_indices: torch.Tensor | None = None,
     reverse_sorted: torch.Tensor | None = None,
+    stage_order_rank: int = -1,
+    stage_order_source_count: int = 1,
+    stage_order_chunks_per_source: int = 1,
 ) -> None: ...

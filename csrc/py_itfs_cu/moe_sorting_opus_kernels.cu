@@ -26,7 +26,10 @@ void moe_sorting_opus_fwd(aiter_tensor_t& topk_ids,
                           int dispatch_policy,
                           std::optional<aiter_tensor_t> local_topk_ids,
                           std::optional<aiter_tensor_t> m_indices,
-                          std::optional<aiter_tensor_t> reverse_sorted)
+                          std::optional<aiter_tensor_t> reverse_sorted,
+                          int stage_order_rank,
+                          int stage_order_source_count,
+                          int stage_order_chunks_per_source)
 {
     AITER_CHECK(topk_weights.dtype() == AITER_DTYPE_fp32,
                 "topk_weights must be FP32 (float32)");
@@ -34,6 +37,28 @@ void moe_sorting_opus_fwd(aiter_tensor_t& topk_ids,
     auto dtype_str = AiterDtype_to_str(topk_ids.dtype());
     int num_tokens = topk_ids.size(0);
     int topk       = topk_ids.size(1);
+
+    if(stage_order_rank >= 0)
+    {
+        AITER_CHECK(stage_order_source_count > 1,
+                    "stage_order_source_count must be greater than one");
+        AITER_CHECK(stage_order_rank < stage_order_source_count,
+                    "stage_order_rank must be smaller than stage_order_source_count");
+        AITER_CHECK(stage_order_chunks_per_source > 0,
+                    "stage_order_chunks_per_source must be positive");
+        AITER_CHECK(num_tokens % stage_order_source_count == 0,
+                    "tokens must divide evenly across stage-order sources");
+        const int tokens_per_source = num_tokens / stage_order_source_count;
+        AITER_CHECK(tokens_per_source % stage_order_chunks_per_source == 0,
+                    "tokens per source must divide evenly across stage-order chunks");
+        AITER_CHECK((tokens_per_source / stage_order_chunks_per_source) % 16 == 0,
+                    "tokens per stage-order chunk must be 16-token aligned");
+        AITER_CHECK(!num_local_tokens.has_value(),
+                    "stage ordering does not support dynamic local token counts");
+        AITER_CHECK(moe_sorting_opus_get_workspace_size(
+                        num_tokens, num_experts, topk, dispatch_policy) != 0,
+                    "stage ordering currently requires the Opus multiphase sorter");
+    }
 
     if(local_topk_ids.has_value())
     {
@@ -79,6 +104,9 @@ void moe_sorting_opus_fwd(aiter_tensor_t& topk_ids,
          num_experts,
          topk,
          static_cast<int>(moe_buf.size(-1)),
-         static_cast<int>(moe_buf.element_size())},
+         static_cast<int>(moe_buf.element_size()),
+         stage_order_rank,
+         stage_order_source_count,
+         stage_order_chunks_per_source},
         {stream});
 }

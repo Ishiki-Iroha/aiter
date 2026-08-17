@@ -742,6 +742,49 @@ __global__ void __launch_bounds__(512, 1) allgather_vec(
 }
 
 template <typename T, int ngpus>
+__global__ void __launch_bounds__(512, 1) allgather_vec_pair(
+    RankData* _dp0,
+    RankData* _dp1,
+    RankSignals sg,
+    Signal* self_sg,
+    T* __restrict__ result0,
+    T* __restrict__ result1,
+    int rank,
+    int size0,
+    int size1)
+{
+    constexpr int tnum_gpu  = THREAD_NUM / ngpus;
+    constexpr int pack_size = 16 / sizeof(T);
+    using P                 = typename opus::vector_t<T, pack_size>;
+    int warp_id             = threadIdx.x / tnum_gpu;
+    int lane_id             = threadIdx.x % tnum_gpu;
+    int tid                 = blockIdx.x * tnum_gpu + lane_id;
+    int stride              = gridDim.x * tnum_gpu;
+    const P* ptrs0[ngpus];
+    const P* ptrs1[ngpus];
+
+#pragma unroll
+    for(int i = 0; i < ngpus; ++i)
+    {
+        ptrs0[i] = (const P*)_dp0->ptrs[i];
+        ptrs1[i] = (const P*)_dp1->ptrs[i];
+    }
+    start_sync<ngpus>(sg, self_sg, rank);
+
+    for(int idx = tid; idx < size0; idx += stride)
+    {
+        int write_idx                                    = warp_id * size0 + idx;
+        *(reinterpret_cast<P*>(&result0[0]) + write_idx) = ptrs0[warp_id][idx];
+    }
+    for(int idx = tid; idx < size1; idx += stride)
+    {
+        int write_idx                                    = warp_id * size1 + idx;
+        *(reinterpret_cast<P*>(&result1[0]) + write_idx) = ptrs1[warp_id][idx];
+    }
+    end_sync<ngpus, true>(sg, self_sg, rank);
+}
+
+template <typename T, int ngpus>
 __global__ void __launch_bounds__(512, 1) allgather_lastdim(RankData* _dp,
                                                             RankSignals sg,
                                                             Signal* self_sg,
@@ -4088,6 +4131,45 @@ void dispatchAllGather(
             break;
         default: printf("allgather world_size error\n");
         }
+    }
+}
+
+template <typename T>
+void dispatchAllGatherPair(hipStream_t stream,
+                           T* input0,
+                           T* output0,
+                           int size0,
+                           T* input1,
+                           T* output1,
+                           int size1,
+                           int block_limit = 80)
+{
+    RankData* ptrs0 = get_buffer_RD(stream, input0);
+    RankData* ptrs1 = get_buffer_RD(stream, input1);
+    constexpr int d = 16 / sizeof(T);
+    if(size0 % d != 0 || size1 % d != 0)
+        throw std::runtime_error("paired all-gather inputs must be 16-byte aligned");
+    size0 /= d;
+    size1 /= d;
+    int tnum_per_block = 512 / world_size_;
+    int block_num      = (std::max(size0, size1) + tnum_per_block - 1) / tnum_per_block;
+    dim3 grid(std::min(block_num, block_limit));
+    dim3 block(512);
+    switch(world_size_)
+    {
+    case 8:
+        allgather_vec_pair<T, 8><<<grid, block, 0, stream>>>(
+            ptrs0, ptrs1, sg_, self_sg_, output0, output1, rank_, size0, size1);
+        break;
+    case 4:
+        allgather_vec_pair<T, 4><<<grid, block, 0, stream>>>(
+            ptrs0, ptrs1, sg_, self_sg_, output0, output1, rank_, size0, size1);
+        break;
+    case 2:
+        allgather_vec_pair<T, 2><<<grid, block, 0, stream>>>(
+            ptrs0, ptrs1, sg_, self_sg_, output0, output1, rank_, size0, size1);
+        break;
+    default: printf("paired allgather world_size error\n");
     }
 }
 

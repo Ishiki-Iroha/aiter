@@ -1326,6 +1326,38 @@ class CustomAllreduce:
         )
         return out
 
+    def all_gather_reg_limited_pair(
+        self,
+        inp0: torch.Tensor,
+        out0: torch.Tensor,
+        inp1: torch.Tensor,
+        out1: torch.Tensor,
+        dim: int = 0,
+        block_limit: int = 80,
+    ):
+        if dim != 0:
+            raise ValueError("paired all-gather currently supports dim=0 only")
+        if not 1 <= block_limit <= 128:
+            raise ValueError("paired all-gather block limit must be in [1, 128]")
+        if len({inp0.dtype, out0.dtype, inp1.dtype, out1.dtype}) != 1:
+            raise TypeError("paired all-gather tensors must have one common dtype")
+        if out0.shape != self._allgather_out_shape(inp0, dim):
+            raise ValueError("first paired all-gather output has the wrong shape")
+        if out1.shape != self._allgather_out_shape(inp1, dim):
+            raise ValueError("second paired all-gather output has the wrong shape")
+        if not all(is_weak_contiguous(t) for t in (inp0, out0, inp1, out1)):
+            raise ValueError("paired all-gather tensors must be weak-contiguous")
+        ops.all_gather_reg_limited_pair(
+            self._ptr,
+            inp0,
+            out0,
+            inp1,
+            out1,
+            dim,
+            block_limit,
+        )
+        return out0, out1
+
     def all_gather_unreg(
         self, inp: torch.Tensor, out: torch.Tensor = None, dim: int = 0
     ):

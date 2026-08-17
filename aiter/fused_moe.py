@@ -182,6 +182,9 @@ def _moe_sorting_impl(
     return_local_topk_ids=False,
     accumulate=True,
     output_aux=False,
+    stage_order_rank=-1,
+    stage_order_source_count=1,
+    stage_order_chunks_per_source=1,
 ):
     device = topk_ids.device
     M, topk = topk_ids.shape
@@ -260,6 +263,9 @@ def _moe_sorting_impl(
             local_topk_ids,
             aux_m_indices,
             aux_reverse_sorted,
+            stage_order_rank,
+            stage_order_source_count,
+            stage_order_chunks_per_source,
         )
     else:
         aiter.moe_sorting_fwd(
@@ -348,7 +354,21 @@ def moe_sorting(
     accumulate=True,
     flat=False,
     output_aux=False,
+    stage_order_rank=-1,
+    stage_order_source_count=1,
+    stage_order_chunks_per_source=1,
 ):
+    if stage_order_rank >= 0:
+        if flat or output_aux:
+            raise ValueError(
+                "stage-ordered moe_sorting does not support flat/output_aux"
+            )
+        if not 1 < stage_order_source_count or not (
+            0 <= stage_order_rank < stage_order_source_count
+        ):
+            raise ValueError("invalid stage-order rank/source topology")
+        if stage_order_chunks_per_source <= 0:
+            raise ValueError("stage-order chunks must be positive")
     if (
         not _USE_CK_MOE_SORTING
         and _USE_FLYDSL_MOE_SORTING
@@ -357,6 +377,7 @@ def moe_sorting(
         and not flat
         and not output_aux
         and dispatch_policy == 0
+        and stage_order_rank < 0
     ):
         return _flydsl_moe_sorting(
             topk_ids,
@@ -385,10 +406,13 @@ def moe_sorting(
             expert_mask,
             num_local_tokens,
             dispatch_policy,
-            use_opus=not _USE_CK_MOE_SORTING,
+            use_opus=(not _USE_CK_MOE_SORTING) or stage_order_rank >= 0,
             return_local_topk_ids=return_local_topk_ids,
             accumulate=accumulate,
             output_aux=output_aux,
+            stage_order_rank=stage_order_rank,
+            stage_order_source_count=stage_order_source_count,
+            stage_order_chunks_per_source=stage_order_chunks_per_source,
         )
     except Exception as e:
         logger.error(f"Error in moe_sorting: {e}")

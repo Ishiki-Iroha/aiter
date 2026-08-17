@@ -63,6 +63,13 @@ void all_gather_reg_limited(fptr_t _fa,
                             const aiter_tensor_t& out,
                             int64_t dim,
                             int64_t block_limit);
+void all_gather_reg_limited_pair(fptr_t _fa,
+                                 const aiter_tensor_t& inp0,
+                                 const aiter_tensor_t& out0,
+                                 const aiter_tensor_t& inp1,
+                                 const aiter_tensor_t& out1,
+                                 int64_t dim,
+                                 int64_t block_limit);
 void all_gather_unreg(fptr_t _fa,
                       const aiter_tensor_t& inp,
                       int64_t reg_buffer,

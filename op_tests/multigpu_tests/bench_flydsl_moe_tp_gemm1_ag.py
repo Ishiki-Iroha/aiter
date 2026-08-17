@@ -22,6 +22,7 @@ import gc
 import json
 import os
 import statistics
+import time
 from datetime import datetime, timezone
 
 os.environ.setdefault("AITER_CUSTOM_AR_MAX_SIZE", str(1024**3))
@@ -51,7 +52,11 @@ from aiter.ops.flydsl.kernels.mega_moe.gr_overlap_proof import (
     prepared_ready_mask_wait_kernel,
     prepared_source_ready_publish_kernel,
 )
-from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
+from aiter.ops.flydsl.kernels.mega_moe.quant import (
+    per_1x32_mx_quant,
+    per_1x32_mx_quant_fp8_chunk_major_out,
+    per_1x32_mx_quant_out,
+)
 from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1
 from aiter.ops.quant import mxfp4_moe_sort_fwd
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
@@ -270,25 +275,15 @@ def prepare_stage1_metadata(
             f"scale={hidden_scale.shape[0]}, ids={token_num}, "
             f"weights={topk_weights.shape[0]}"
         )
+    route_metadata = prepare_stage1_route_metadata(
+        args, topk_ids, topk_weights
+    )
     (
         sorted_ids,
         sorted_weights,
         sorted_expert_ids,
         num_valid_ids,
-        sorting_out,
-    ) = moe_sorting(
-        topk_ids,
-        topk_weights,
-        args.experts,
-        args.hidden,
-        torch.bfloat16,
-        args.tile_m,
-    )
-    del sorting_out
-    sorted_ids = sorted_ids.to(torch.int32).contiguous()
-    sorted_weights = sorted_weights.to(torch.float32).contiguous()
-    sorted_expert_ids = sorted_expert_ids.to(torch.int32).contiguous()
-    num_valid_ids = num_valid_ids.to(torch.int32).contiguous()
+    ) = route_metadata
     scale_sorted = mxfp4_moe_sort_fwd(
         hidden_scale,
         sorted_ids=sorted_ids,
@@ -305,12 +300,51 @@ def prepare_stage1_metadata(
     )
 
 
+def prepare_stage1_route_metadata(
+    args,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    stage_order_rank: int = -1,
+):
+    """Build only production route/sort metadata, without A-scale sorting."""
+    token_num = topk_ids.shape[0]
+    if topk_weights.shape[0] != token_num:
+        raise ValueError("Stage1 route tensors must have the same token dimension")
+    (
+        sorted_ids,
+        sorted_weights,
+        sorted_expert_ids,
+        num_valid_ids,
+        sorting_out,
+    ) = moe_sorting(
+        topk_ids,
+        topk_weights,
+        args.experts,
+        args.hidden,
+        torch.bfloat16,
+        args.tile_m,
+        stage_order_rank=stage_order_rank,
+        stage_order_source_count=args.tp_size,
+        stage_order_chunks_per_source=args.p2p_chunks_per_source,
+        accumulate=False,
+    )
+    del sorting_out
+    return (
+        sorted_ids.to(torch.int32).contiguous(),
+        sorted_weights.to(torch.float32).contiguous(),
+        sorted_expert_ids.to(torch.int32).contiguous(),
+        num_valid_ids.to(torch.int32).contiguous(),
+    )
+
+
 def reorder_metadata_by_ready_stage(
     args,
     metadata,
     hidden_scale: torch.Tensor,
     *,
     rank: int,
+    topk_ids: torch.Tensor,
 ):
     """Keep expert-major order while grouping rows by payload arrival stage."""
     if args.p2p_chunks_per_source <= 1:
@@ -339,7 +373,23 @@ def reorder_metadata_by_ready_stage(
     active_ids[:copy_rows].copy_(sorted_ids[:copy_rows])
     active_weights[:copy_rows].copy_(sorted_weights[:copy_rows])
     logical = active_ids & 0xFFFFFF
-    valid = logical < args.tokens
+    route_slot = torch.bitwise_right_shift(active_ids, 24) & 0xFF
+    candidate_route = (logical < args.tokens) & (route_slot < args.topk)
+    row_index = torch.arange(
+        active_rows, dtype=torch.int32, device=active_ids.device
+    )
+    within_prefix = row_index < num_valid_ids[0]
+    route_row = within_prefix & candidate_route
+    active_ids = torch.where(
+        route_row,
+        active_ids,
+        torch.full_like(active_ids, args.tokens),
+    )
+    active_weights = torch.where(
+        route_row, active_weights, torch.zeros_like(active_weights)
+    )
+    logical = active_ids & 0xFFFFFF
+    valid = route_row & (logical < args.tokens)
     tokens_per_source = args.tokens // args.tp_size
     tokens_per_chunk = tokens_per_source // args.p2p_chunks_per_source
     source = torch.div(logical, tokens_per_source, rounding_mode="floor")
@@ -354,13 +404,27 @@ def reorder_metadata_by_ready_stage(
             torch.full_like(logical, args.p2p_chunks_per_source + 1),
         ),
     )
-    expert_key = torch.where(
-        (row_experts >= 0) & (row_experts < args.experts),
+    padded_expert = torch.where(
+        within_prefix
+        & (row_experts >= 0)
+        & (row_experts < args.experts),
         row_experts,
         torch.full_like(row_experts, args.experts),
     )
+    safe_token = torch.where(route_row, logical, torch.zeros_like(logical))
+    safe_slot = torch.where(
+        route_row, route_slot, torch.zeros_like(route_slot)
+    )
+    route_expert = topk_ids[
+        safe_token.to(torch.int64), safe_slot.to(torch.int64)
+    ]
+    expert_key = torch.where(route_row, route_expert, padded_expert)
+    route_slot = torch.bitwise_right_shift(active_ids, 24) & 0xFF
+    route_key = logical * args.topk + route_slot
+    stage_key = expert_key * (args.p2p_chunks_per_source + 2) + arrival_stage
+    schedule_key = stage_key * (args.tokens * args.topk + 1) + route_key
     order = torch.argsort(
-        expert_key * (args.p2p_chunks_per_source + 2) + arrival_stage,
+        schedule_key,
         stable=True,
     )
     reordered_ids = active_ids[order].contiguous()
@@ -496,6 +560,7 @@ def run_stage1_compute(
     tile_schedule: torch.Tensor | None = None,
     source_work_queue: torch.Tensor | None = None,
     chunk_major_a: bool = False,
+    raw_chunk_major_scale: bool = False,
     eligible_queue: bool = False,
     queue_stage_counts: tuple[int, ...] = (),
     queue_stage_masks: tuple[int, ...] = (),
@@ -549,6 +614,7 @@ def run_stage1_compute(
             else args.tp_size * args.p2p_chunks_per_source
         ),
         source_ready_chunk_major_a=chunk_major_a,
+        source_ready_chunk_major_scale=raw_chunk_major_scale,
         source_ready_source_count=args.tp_size,
         source_ready_chunks_per_source=args.p2p_chunks_per_source,
         source_ready_k_batch_wait=k_batch_ready,
@@ -645,6 +711,21 @@ def parse_args():
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--iterations", type=int, default=10)
     parser.add_argument("--warmup-replays", type=int, default=2)
+    parser.add_argument(
+        "--direct-replay-skew-us",
+        type=float,
+        default=0.0,
+        help=(
+            "host delay applied to the final rank before each direct fused "
+            "graph replay in a post-timing generation-skew stress"
+        ),
+    )
+    parser.add_argument(
+        "--direct-replay-skew-iterations",
+        type=int,
+        default=100,
+        help="direct fused graph replays in the post-timing rank-skew stress",
+    )
     parser.add_argument(
         "--eager-timing",
         action="store_true",
@@ -771,6 +852,12 @@ def parse_args():
         parser.error("--experts/--topk must describe a valid top-k")
     if args.rounds <= 0 or args.iterations <= 0 or args.warmup_replays < 0:
         parser.error("rounds/iterations must be positive and warmup non-negative")
+    if args.direct_replay_skew_us < 0:
+        parser.error("--direct-replay-skew-us must be non-negative")
+    if args.direct_replay_skew_iterations <= 0:
+        parser.error("--direct-replay-skew-iterations must be positive")
+    if args.direct_replay_skew_us and args.eager_timing:
+        parser.error("direct replay skew stress requires graph timing")
     if args.source_schedule_expert_batch <= 0:
         parser.error("--source-schedule-expert-batch must be positive")
     if args.ready_queue_workers <= 0:
@@ -903,11 +990,23 @@ def main():
         "gemm1_custom_ag_chunk",
         "custom_ag_chunk_queue_serial",
         "gemm1_custom_ag_chunk_queue",
+        "gemm1_custom_ag_chunk_queue_quant",
+        "custom_ag_chunk_qs_r",
+        "custom_ag_chunk_qs_direct_r",
+        "gemm1_custom_ag_chunk_queue_quant_qs_transport",
+        "gemm1_custom_ag_chunk_queue_quant_qs_lds_consume",
+        "gemm1_custom_ag_chunk_queue_quant_qs_direct_consume",
+        "custom_ag_chunk_queue_qs_lds_g",
         "custom_ag_chunk_queue_g",
     }
     custom_ag_eligible_metric_names = {
         "custom_ag_chunk_queue_serial",
         "gemm1_custom_ag_chunk_queue",
+        "gemm1_custom_ag_chunk_queue_quant",
+        "gemm1_custom_ag_chunk_queue_quant_qs_transport",
+        "gemm1_custom_ag_chunk_queue_quant_qs_lds_consume",
+        "gemm1_custom_ag_chunk_queue_quant_qs_direct_consume",
+        "custom_ag_chunk_queue_qs_lds_g",
         "custom_ag_chunk_queue_g",
     }
     ready_queue_metric_names = {
@@ -984,6 +1083,7 @@ def main():
     relay_requested = not args.metrics or bool(
         relay_metric_names.intersection(args.metrics)
     )
+    stage_sort_requested = "route_prep_stage" in args.metrics
     try:
         log_stage(rank, "build deterministic source-local inputs")
         hidden, topk_ids, topk_weights = make_local_inputs(args, rank, device)
@@ -1071,6 +1171,7 @@ def main():
                     global_metadata,
                     global_scale_ref,
                     rank=rank,
+                    topk_ids=global_ids_ref,
                 )
                 reordered_stage1 = run_stage1_compute(
                     args, global_q_ref, w1, w1_scale, global_metadata
@@ -1089,7 +1190,75 @@ def main():
                         "Stage1 ready-stage route order mismatch: "
                         f"{correctness}"
                     )
-
+            if stage_sort_requested:
+                if not args.custom_ag_route_stage_order:
+                    raise ValueError(
+                        "route_prep_stage requires --custom-ag-route-stage-order"
+                    )
+                stage_route = prepare_stage1_route_metadata(
+                    args,
+                    global_ids_ref,
+                    global_weights_ref,
+                    stage_order_rank=rank,
+                )
+                torch.cuda.synchronize()
+                valid_rows = int(stage_route[3][0].item())
+                valid_tiles = valid_rows // args.tile_m
+                expected_ids = global_metadata[0][:valid_rows]
+                expected_tokens = expected_ids & 0xFFFFFF
+                expected_slots = (
+                    torch.bitwise_right_shift(expected_ids, 24) & 0xFF
+                )
+                route_rows = (expected_tokens < args.tokens) & (
+                    expected_slots < args.topk
+                )
+                padding_rows = ~route_rows
+                stage_correctness = {
+                    "stage_sort_route_id_mismatches": int(
+                        (
+                            stage_route[0][:valid_rows][route_rows]
+                            != expected_ids[route_rows]
+                        )
+                        .sum()
+                        .item()
+                    ),
+                    "stage_sort_padding_token_mismatches": int(
+                        (
+                            (
+                                stage_route[0][:valid_rows][padding_rows]
+                                & 0xFFFFFF
+                            )
+                            != args.tokens
+                        )
+                        .sum()
+                        .item()
+                    ),
+                    "stage_sort_weight_bit_mismatches": int(
+                        (
+                            stage_route[1][:valid_rows].view(torch.int32)
+                            != global_metadata[1][:valid_rows].view(torch.int32)
+                        )
+                        .sum()
+                        .item()
+                    ),
+                    "stage_sort_expert_mismatches": int(
+                        (
+                            stage_route[2][:valid_tiles]
+                            != global_metadata[2][:valid_tiles]
+                        )
+                        .sum()
+                        .item()
+                    ),
+                    "stage_sort_num_valid_mismatches": int(
+                        (stage_route[3] != global_metadata[3]).sum().item()
+                    ),
+                }
+                correctness.update(stage_correctness)
+                if any(stage_correctness.values()):
+                    raise AssertionError(
+                        "Stage1 production stage-order sort mismatch: "
+                        f"{stage_correctness}"
+                    )
         def run_quant_local():
             holders["quant_local"] = quantize(hidden)
 
@@ -1125,6 +1294,19 @@ def main():
         def run_route_prep():
             holders["route_prep"] = prepare_stage1_metadata(
                 args, global_scale_ref, global_ids_ref, global_weights_ref
+            )
+
+        def run_route_prep_stage():
+            holders["route_prep_stage"] = prepare_stage1_route_metadata(
+                args,
+                global_ids_ref,
+                global_weights_ref,
+                stage_order_rank=rank,
+            )
+
+        def run_route_prep_expert():
+            holders["route_prep_expert"] = prepare_stage1_route_metadata(
+                args, global_ids_ref, global_weights_ref
             )
 
         def run_gemm1_compute():
@@ -1199,6 +1381,11 @@ def main():
         custom_ag_g_work_queue = None
         custom_ag_chunk_inputs = None
         custom_ag_chunk_dst = None
+        custom_ag_scale_chunk_inputs = None
+        custom_ag_direct_chunk_inputs = None
+        custom_ag_direct_scale_chunk_inputs = None
+        custom_ag_scale_chunk_dst = None
+        custom_ag_raw_scale_metadata = None
         custom_ag_chunk_events = None
         custom_ag_eligible_schedule = None
         custom_ag_eligible_stage_work_counts = None
@@ -1560,9 +1747,53 @@ def main():
                 )
                 for chunk_input in custom_ag_chunk_inputs[1:]:
                     custom_ag_ca_comm.register_input_buffer(chunk_input)
+                custom_ag_ca_comm.register_input_buffer(local_scale)
+                custom_ag_scale_chunk_inputs = tuple(
+                    local_scale[
+                        chunk
+                        * custom_tokens_per_chunk : (chunk + 1)
+                        * custom_tokens_per_chunk
+                    ]
+                    for chunk in range(args.p2p_chunks_per_source)
+                )
+                for chunk_input in custom_ag_scale_chunk_inputs[1:]:
+                    custom_ag_ca_comm.register_input_buffer(chunk_input)
                 dist.barrier(group=group)
                 custom_ag_dst = torch.empty_like(global_q_ref)
                 custom_ag_chunk_dst = torch.empty_like(global_q_ref)
+                custom_ag_scale_chunk_dst = torch.empty_like(
+                    global_scale_ref
+                )
+                direct_value_layout = custom_ag_chunk_dst.view(
+                    args.p2p_chunks_per_source,
+                    args.tp_size,
+                    custom_tokens_per_chunk,
+                    args.hidden,
+                )
+                direct_scale_layout = custom_ag_scale_chunk_dst.view(
+                    args.p2p_chunks_per_source,
+                    args.tp_size,
+                    custom_tokens_per_chunk,
+                    args.hidden // 32,
+                )
+                custom_ag_direct_chunk_inputs = tuple(
+                    direct_value_layout[chunk, rank]
+                    for chunk in range(args.p2p_chunks_per_source)
+                )
+                custom_ag_direct_scale_chunk_inputs = tuple(
+                    direct_scale_layout[chunk, rank]
+                    for chunk in range(args.p2p_chunks_per_source)
+                )
+                for direct_input in (
+                    *custom_ag_direct_chunk_inputs,
+                    *custom_ag_direct_scale_chunk_inputs,
+                ):
+                    custom_ag_ca_comm.register_input_buffer(direct_input)
+                dist.barrier(group=group)
+                custom_ag_raw_scale_metadata = (
+                    *global_metadata[:4],
+                    custom_ag_scale_chunk_dst,
+                )
                 custom_ag_stream = torch.cuda.Stream(
                     device=device, priority=-1
                 )
@@ -2423,10 +2654,101 @@ def main():
                 current.wait_event(custom_ag_chunk_events[0])
             return current
 
+        def start_custom_ag_chunk_qs(*, direct: bool = False):
+            current = torch.cuda.current_stream(device)
+            custom_ag_ready.fill_(local_ready_value)
+            tokens_per_chunk = (
+                local_q.shape[0] // args.p2p_chunks_per_source
+            )
+            value_dst_layout = custom_ag_chunk_dst.view(
+                args.p2p_chunks_per_source,
+                args.tp_size,
+                tokens_per_chunk,
+                args.hidden,
+            )
+            scale_dst_layout = custom_ag_scale_chunk_dst.view(
+                args.p2p_chunks_per_source,
+                args.tp_size,
+                tokens_per_chunk,
+                args.hidden // 32,
+            )
+            if direct:
+                value_inputs = custom_ag_direct_chunk_inputs
+                scale_inputs = custom_ag_direct_scale_chunk_inputs
+            else:
+                value_src_layout = local_q.view(
+                    args.p2p_chunks_per_source,
+                    tokens_per_chunk,
+                    args.hidden,
+                )
+                scale_src_layout = local_scale.view(
+                    args.p2p_chunks_per_source,
+                    tokens_per_chunk,
+                    args.hidden // 32,
+                )
+                value_dst_layout[:, rank].copy_(value_src_layout)
+                scale_dst_layout[:, rank].copy_(scale_src_layout)
+                value_inputs = custom_ag_chunk_inputs
+                scale_inputs = custom_ag_scale_chunk_inputs
+            custom_ag_stream.wait_stream(current)
+            published_mask = int(local_ready_value) & 0xFFFFFFFF
+            with torch.cuda.stream(custom_ag_stream):
+                for chunk, (value_input, scale_input) in enumerate(
+                    zip(
+                        value_inputs,
+                        scale_inputs,
+                        strict=True,
+                    )
+                ):
+                    custom_ag_ca_comm.all_gather_reg_limited_pair(
+                        value_input.view(torch.float16).view(-1),
+                        value_dst_layout[chunk].view(torch.float16).view(-1),
+                        scale_input.view(torch.float16).view(-1),
+                        scale_dst_layout[chunk].view(torch.float16).view(-1),
+                        dim=0,
+                        block_limit=args.custom_ag_blocks,
+                    )
+                    for source in range(args.tp_size):
+                        published_mask |= 1 << (
+                            source * args.p2p_chunks_per_source + chunk
+                        )
+                    prepared_source_ready_publish_kernel(
+                        custom_ag_ready.view(torch.uint8),
+                        ready_offset=0,
+                        epoch=signed_i32(published_mask),
+                        stream=custom_ag_stream,
+                    )
+                    custom_ag_chunk_events[chunk].record(custom_ag_stream)
+            return current
+
         def run_custom_ag_chunk_r():
             current = start_custom_ag_chunk()
             current.wait_stream(custom_ag_stream)
             holders["custom_ag_chunk_r"] = custom_ag_chunk_dst
+
+        def run_custom_ag_chunk_qs_r():
+            current = start_custom_ag_chunk_qs()
+            current.wait_stream(custom_ag_stream)
+            holders["custom_ag_chunk_qs_r"] = (
+                custom_ag_chunk_dst,
+                custom_ag_scale_chunk_dst,
+            )
+
+        def run_custom_ag_chunk_qs_direct_r():
+            per_1x32_mx_quant_fp8_chunk_major_out(
+                hidden,
+                custom_ag_chunk_dst,
+                custom_ag_scale_chunk_dst,
+                rank=rank,
+                source_count=args.tp_size,
+                chunks_per_source=args.p2p_chunks_per_source,
+            )
+            current = start_custom_ag_chunk_qs(direct=True)
+            current.wait_stream(custom_ag_stream)
+            holders["custom_ag_chunk_qs_direct_r"] = (
+                custom_ag_chunk_dst,
+                custom_ag_scale_chunk_dst,
+            )
 
         def run_custom_ag_chunk_serial():
             current = start_custom_ag_chunk()
@@ -2519,6 +2841,158 @@ def main():
             )
             current.wait_stream(custom_ag_stream)
 
+        def run_gemm1_custom_ag_chunk_queue_quant():
+            # Quantize directly into the stable, IPC-registered custom-AG
+            # source.  This first production-shaped gate deliberately keeps
+            # the already-prepared scale/route metadata in GEMM so it measures
+            # only the live-quant critical-path increment.
+            per_1x32_mx_quant_out(
+                hidden,
+                local_q,
+                local_scale,
+                quant_mode="fp8",
+            )
+            current = start_custom_ag_chunk()
+            holders["gemm1_custom_ag_chunk_queue_quant"] = (
+                run_stage1_compute(
+                    args,
+                    custom_ag_chunk_dst,
+                    w1,
+                    w1_scale,
+                    global_metadata,
+                    source_ready=custom_ag_ready,
+                    tile_source_masks=tile_source_masks,
+                    tile_schedule=custom_ag_eligible_schedule,
+                    source_work_queue=source_work_queue,
+                    chunk_major_a=True,
+                    eligible_queue=True,
+                    queue_stage_counts=(
+                        custom_ag_eligible_stage_work_counts
+                    ),
+                    queue_stage_masks=(
+                        custom_ag_eligible_stage_ready_masks
+                    ),
+                    source_work_count=custom_ag_eligible_work_count,
+                )
+            )
+            current.wait_stream(custom_ag_stream)
+
+        def run_gemm1_custom_ag_chunk_queue_quant_qs_transport():
+            # The paired collective transports the live values and scales in
+            # one CTA grid and publishes ready only after both destinations
+            # are visible.  GEMM still uses the prepared sorted scale in this
+            # narrow transport-cost gate; the next step replaces it.
+            per_1x32_mx_quant_out(
+                hidden,
+                local_q,
+                local_scale,
+                quant_mode="fp8",
+            )
+            current = start_custom_ag_chunk_qs()
+            holders[
+                "gemm1_custom_ag_chunk_queue_quant_qs_transport"
+            ] = run_stage1_compute(
+                args,
+                custom_ag_chunk_dst,
+                w1,
+                w1_scale,
+                global_metadata,
+                source_ready=custom_ag_ready,
+                tile_source_masks=tile_source_masks,
+                tile_schedule=custom_ag_eligible_schedule,
+                source_work_queue=source_work_queue,
+                chunk_major_a=True,
+                eligible_queue=True,
+                queue_stage_counts=custom_ag_eligible_stage_work_counts,
+                queue_stage_masks=custom_ag_eligible_stage_ready_masks,
+                source_work_count=custom_ag_eligible_work_count,
+            )
+            current.wait_stream(custom_ag_stream)
+
+        def run_gemm1_custom_ag_chunk_queue_quant_qs_lds_consume():
+            per_1x32_mx_quant_out(
+                hidden,
+                local_q,
+                local_scale,
+                quant_mode="fp8",
+            )
+            current = start_custom_ag_chunk_qs()
+            holders[
+                "gemm1_custom_ag_chunk_queue_quant_qs_lds_consume"
+            ] = run_stage1_compute(
+                args,
+                custom_ag_chunk_dst,
+                w1,
+                w1_scale,
+                custom_ag_raw_scale_metadata,
+                source_ready=custom_ag_ready,
+                tile_source_masks=tile_source_masks,
+                tile_schedule=custom_ag_eligible_schedule,
+                source_work_queue=source_work_queue,
+                chunk_major_a=True,
+                raw_chunk_major_scale=True,
+                eligible_queue=True,
+                queue_stage_counts=custom_ag_eligible_stage_work_counts,
+                queue_stage_masks=custom_ag_eligible_stage_ready_masks,
+                source_work_count=custom_ag_eligible_work_count,
+            )
+            current.wait_stream(custom_ag_stream)
+
+        def run_gemm1_custom_ag_chunk_queue_quant_qs_direct_consume():
+            # Write this rank directly into the chunk-major AG destination.
+            # Those slots are also the registered source for peer ranks, so
+            # the paired collective only needs to fill the remote slots.
+            per_1x32_mx_quant_fp8_chunk_major_out(
+                hidden,
+                custom_ag_chunk_dst,
+                custom_ag_scale_chunk_dst,
+                rank=rank,
+                source_count=args.tp_size,
+                chunks_per_source=args.p2p_chunks_per_source,
+            )
+            current = start_custom_ag_chunk_qs(direct=True)
+            holders[
+                "gemm1_custom_ag_chunk_queue_quant_qs_direct_consume"
+            ] = run_stage1_compute(
+                args,
+                custom_ag_chunk_dst,
+                w1,
+                w1_scale,
+                custom_ag_raw_scale_metadata,
+                source_ready=custom_ag_ready,
+                tile_source_masks=tile_source_masks,
+                tile_schedule=custom_ag_eligible_schedule,
+                source_work_queue=source_work_queue,
+                chunk_major_a=True,
+                raw_chunk_major_scale=True,
+                eligible_queue=True,
+                queue_stage_counts=custom_ag_eligible_stage_work_counts,
+                queue_stage_masks=custom_ag_eligible_stage_ready_masks,
+                source_work_count=custom_ag_eligible_work_count,
+            )
+            current.wait_stream(custom_ag_stream)
+
+        def run_custom_ag_chunk_queue_qs_lds_g():
+            custom_ag_g_ready.fill_(
+                signed_i32((1 << dependency_count) - 1)
+            )
+            holders["custom_ag_chunk_queue_qs_lds_g"] = run_stage1_compute(
+                args,
+                custom_ag_chunk_dst,
+                w1,
+                w1_scale,
+                custom_ag_raw_scale_metadata,
+                source_ready=custom_ag_g_ready,
+                tile_source_masks=tile_source_masks,
+                tile_schedule=custom_ag_eligible_schedule,
+                source_work_queue=custom_ag_g_work_queue,
+                chunk_major_a=True,
+                raw_chunk_major_scale=True,
+                eligible_queue=True,
+                queue_stage_counts=custom_ag_eligible_stage_work_counts,
+                queue_stage_masks=custom_ag_eligible_stage_ready_masks,
+                source_work_count=custom_ag_eligible_work_count,
+            )
 
         def reset_control_relay():
             source_ready_all.copy_(relay_initial_ready, non_blocking=True)
@@ -2958,6 +3432,31 @@ def main():
         if global_metadata is not None and custom_ag_requested:
             custom_ag_dst.view(torch.uint8).fill_(0xFF)
             custom_ag_chunk_dst.view(torch.uint8).fill_(0xFF)
+            custom_ag_scale_chunk_dst.view(torch.uint8).fill_(0xFF)
+            if "custom_ag_chunk_queue_qs_lds_g" in selected_custom_ag_metrics:
+                tokens_per_chunk = (
+                    args.tokens // args.tp_size // args.p2p_chunks_per_source
+                )
+                custom_ag_chunk_dst.copy_(
+                    global_q_ref.view(
+                        args.tp_size,
+                        args.p2p_chunks_per_source,
+                        tokens_per_chunk,
+                        args.hidden,
+                    )
+                    .permute(1, 0, 2, 3)
+                    .reshape_as(custom_ag_chunk_dst)
+                )
+                custom_ag_scale_chunk_dst.copy_(
+                    global_scale_ref.view(
+                        args.tp_size,
+                        args.p2p_chunks_per_source,
+                        tokens_per_chunk,
+                        args.hidden // 32,
+                    )
+                    .permute(1, 0, 2, 3)
+                    .reshape_as(custom_ag_scale_chunk_dst)
+                )
             custom_correctness_bodies = {
                 "custom_ag_values_r": run_custom_ag_values_r,
                 "custom_ag_values_serial": run_custom_ag_values_serial,
@@ -2972,6 +3471,25 @@ def main():
                 "custom_ag_chunk_queue_g": run_custom_ag_chunk_queue_g,
                 "gemm1_custom_ag_chunk_queue": (
                     run_gemm1_custom_ag_chunk_queue
+                ),
+                "gemm1_custom_ag_chunk_queue_quant": (
+                    run_gemm1_custom_ag_chunk_queue_quant
+                ),
+                "custom_ag_chunk_qs_r": run_custom_ag_chunk_qs_r,
+                "custom_ag_chunk_qs_direct_r": (
+                    run_custom_ag_chunk_qs_direct_r
+                ),
+                "gemm1_custom_ag_chunk_queue_quant_qs_transport": (
+                    run_gemm1_custom_ag_chunk_queue_quant_qs_transport
+                ),
+                "gemm1_custom_ag_chunk_queue_quant_qs_lds_consume": (
+                    run_gemm1_custom_ag_chunk_queue_quant_qs_lds_consume
+                ),
+                "gemm1_custom_ag_chunk_queue_quant_qs_direct_consume": (
+                    run_gemm1_custom_ag_chunk_queue_quant_qs_direct_consume
+                ),
+                "custom_ag_chunk_queue_qs_lds_g": (
+                    run_custom_ag_chunk_queue_qs_lds_g
                 ),
             }
             for name, body in custom_correctness_bodies.items():
@@ -3004,6 +3522,13 @@ def main():
                 "custom_ag_chunk_queue_serial",
                 "custom_ag_chunk_queue_g",
                 "gemm1_custom_ag_chunk_queue",
+                "gemm1_custom_ag_chunk_queue_quant",
+                "custom_ag_chunk_qs_r",
+                "custom_ag_chunk_qs_direct_r",
+                "gemm1_custom_ag_chunk_queue_quant_qs_transport",
+                "gemm1_custom_ag_chunk_queue_quant_qs_lds_consume",
+                "gemm1_custom_ag_chunk_queue_quant_qs_direct_consume",
+                "custom_ag_chunk_queue_qs_lds_g",
             }
             if chunk_ag_metrics.intersection(selected_custom_ag_metrics):
                 custom_tokens_per_chunk = (
@@ -3031,6 +3556,40 @@ def main():
                     raise AssertionError(
                         f"Stage1 custom-AG chunk values mismatch: {correctness}"
                     )
+            qs_metrics = {
+                "custom_ag_chunk_qs_r",
+                "custom_ag_chunk_qs_direct_r",
+                "gemm1_custom_ag_chunk_queue_quant_qs_transport",
+                "gemm1_custom_ag_chunk_queue_quant_qs_lds_consume",
+                "gemm1_custom_ag_chunk_queue_quant_qs_direct_consume",
+                "custom_ag_chunk_queue_qs_lds_g",
+            }
+            if qs_metrics.intersection(selected_custom_ag_metrics):
+                custom_tokens_per_chunk = (
+                    local_scale.shape[0] // args.p2p_chunks_per_source
+                )
+                custom_ag_scale_chunk_logical = (
+                    custom_ag_scale_chunk_dst.view(
+                        args.p2p_chunks_per_source,
+                        args.tp_size,
+                        custom_tokens_per_chunk,
+                        args.hidden // 32,
+                    )
+                    .permute(1, 0, 2, 3)
+                    .reshape(args.tokens, args.hidden // 32)
+                )
+                correctness["custom_ag_chunk_scale_byte_mismatches"] = int(
+                    (
+                        custom_ag_scale_chunk_logical.view(torch.uint8)
+                        != global_scale_ref.view(torch.uint8)
+                    )
+                    .sum()
+                    .item()
+                )
+                if correctness["custom_ag_chunk_scale_byte_mismatches"]:
+                    raise AssertionError(
+                        f"Stage1 custom-AG chunk scale mismatch: {correctness}"
+                    )
             for name in {
                 "custom_ag_values_serial",
                 "gemm1_custom_ag_independent",
@@ -3040,6 +3599,11 @@ def main():
                 "custom_ag_chunk_queue_serial",
                 "custom_ag_chunk_queue_g",
                 "gemm1_custom_ag_chunk_queue",
+                "gemm1_custom_ag_chunk_queue_quant",
+                "gemm1_custom_ag_chunk_queue_quant_qs_transport",
+                "gemm1_custom_ag_chunk_queue_quant_qs_lds_consume",
+                "gemm1_custom_ag_chunk_queue_quant_qs_direct_consume",
+                "custom_ag_chunk_queue_qs_lds_g",
             }.intersection(selected_custom_ag_metrics):
                 correctness[f"{name}_output_byte_mismatches"] = int(
                     (
@@ -3052,6 +3616,35 @@ def main():
                 if correctness[f"{name}_output_byte_mismatches"]:
                     raise AssertionError(
                         f"Stage1 custom-AG overlap mismatch: {correctness}"
+                    )
+            if (
+                "gemm1_custom_ag_chunk_queue_quant"
+                in selected_custom_ag_metrics
+                or "gemm1_custom_ag_chunk_queue_quant_qs_transport"
+                in selected_custom_ag_metrics
+                or "gemm1_custom_ag_chunk_queue_quant_qs_lds_consume"
+                in selected_custom_ag_metrics
+            ):
+                local_rows = local_scale.shape[0]
+                local_scale_ref = global_scale_ref[
+                    rank * local_rows : (rank + 1) * local_rows
+                ]
+                correctness["custom_ag_live_quant_scale_byte_mismatches"] = (
+                    int(
+                        (
+                            local_scale.view(torch.uint8)
+                            != local_scale_ref.view(torch.uint8)
+                        )
+                        .sum()
+                        .item()
+                    )
+                )
+                if correctness[
+                    "custom_ag_live_quant_scale_byte_mismatches"
+                ]:
+                    raise AssertionError(
+                        "Stage1 custom-AG live quant scale mismatch: "
+                        f"{correctness}"
                     )
 
         if global_metadata is not None and rccl_chunk_requested:
@@ -3322,6 +3915,8 @@ def main():
         if args.with_gemm1:
             bodies.update(
                 route_prep=run_route_prep,
+                route_prep_expert=run_route_prep_expert,
+                route_prep_stage=run_route_prep_stage,
                 gemm1_compute=run_gemm1_compute,
                 gemm1_ready=run_gemm1_ready,
                 gemm1_ready_queue=run_gemm1_ready_queue,
@@ -3344,6 +3939,23 @@ def main():
                 custom_ag_chunk_queue_serial=run_custom_ag_chunk_queue_serial,
                 custom_ag_chunk_queue_g=run_custom_ag_chunk_queue_g,
                 gemm1_custom_ag_chunk_queue=run_gemm1_custom_ag_chunk_queue,
+                gemm1_custom_ag_chunk_queue_quant=(
+                    run_gemm1_custom_ag_chunk_queue_quant
+                ),
+                custom_ag_chunk_qs_r=run_custom_ag_chunk_qs_r,
+                custom_ag_chunk_qs_direct_r=run_custom_ag_chunk_qs_direct_r,
+                gemm1_custom_ag_chunk_queue_quant_qs_transport=(
+                    run_gemm1_custom_ag_chunk_queue_quant_qs_transport
+                ),
+                gemm1_custom_ag_chunk_queue_quant_qs_lds_consume=(
+                    run_gemm1_custom_ag_chunk_queue_quant_qs_lds_consume
+                ),
+                gemm1_custom_ag_chunk_queue_quant_qs_direct_consume=(
+                    run_gemm1_custom_ag_chunk_queue_quant_qs_direct_consume
+                ),
+                custom_ag_chunk_queue_qs_lds_g=(
+                    run_custom_ag_chunk_queue_qs_lds_g
+                ),
                 rccl_chunk_values_r=run_rccl_chunk_values_r,
                 rccl_chunk_values_serial=run_rccl_chunk_values_serial,
                 gemm1_rccl_chunk_values=run_gemm1_rccl_chunk_values,
@@ -3434,6 +4046,173 @@ def main():
                     timer(graphs[name], args.iterations, group, world)
                 )
 
+        direct_replay_metric = (
+            "gemm1_custom_ag_chunk_queue_quant_qs_direct_consume"
+        )
+        direct_replay_q_ref = global_q_ref
+        direct_replay_scale_ref = global_scale_ref
+        direct_replay_stage1_ref = stage1_ref
+        if (
+            direct_replay_metric in graphs
+            and args.direct_replay_skew_us > 0
+        ):
+            slow_rank = world - 1
+            log_stage(
+                rank,
+                "stress direct fused generation skew: "
+                f"rank {slow_rank} delayed {args.direct_replay_skew_us:g} us "
+                f"for {args.direct_replay_skew_iterations} replays",
+            )
+            hidden_generation0 = hidden.clone()
+            hidden_generation1 = hidden.neg()
+            torch.cuda.synchronize(device)
+            barrier(group)
+            for replay_index in range(args.direct_replay_skew_iterations):
+                if rank == slow_rank:
+                    time.sleep(args.direct_replay_skew_us / 1_000_000.0)
+                generation = (replay_index + rank) & 1
+                hidden.copy_(
+                    hidden_generation1
+                    if generation
+                    else hidden_generation0
+                )
+                graphs[direct_replay_metric].replay()
+            torch.cuda.synchronize(device)
+            barrier(group)
+
+            final_local_q, final_local_scale = quantize(hidden)
+            (
+                direct_replay_q_ref,
+                direct_replay_scale_ref,
+                final_global_ids,
+                final_global_weights,
+            ) = gather_quantized_payload(
+                final_local_q,
+                final_local_scale,
+                topk_ids,
+                topk_weights,
+            )
+            direct_replay_metadata = prepare_stage1_metadata(
+                args,
+                direct_replay_scale_ref,
+                final_global_ids,
+                final_global_weights,
+            )
+            if args.custom_ag_route_stage_order:
+                direct_replay_metadata = reorder_metadata_by_ready_stage(
+                    args,
+                    direct_replay_metadata,
+                    direct_replay_scale_ref,
+                    rank=rank,
+                    topk_ids=final_global_ids,
+                )
+            direct_replay_stage1_ref = run_stage1_compute(
+                args,
+                direct_replay_q_ref,
+                w1,
+                w1_scale,
+                direct_replay_metadata,
+            )
+            torch.cuda.synchronize(device)
+            if not int(
+                (
+                    direct_replay_q_ref.view(torch.uint8)
+                    != global_q_ref.view(torch.uint8)
+                )
+                .sum()
+                .item()
+            ):
+                raise AssertionError(
+                    "direct replay skew final generation did not change payload"
+                )
+
+        if direct_replay_metric in graphs:
+            log_stage(rank, "validate final direct fused replay state")
+            barrier(group)
+            direct_tokens_per_chunk = (
+                local_q.shape[0] // args.p2p_chunks_per_source
+            )
+            direct_values_logical = (
+                custom_ag_chunk_dst.view(
+                    args.p2p_chunks_per_source,
+                    args.tp_size,
+                    direct_tokens_per_chunk,
+                    args.hidden,
+                )
+                .permute(1, 0, 2, 3)
+                .reshape(args.tokens, args.hidden)
+            )
+            direct_scales_logical = (
+                custom_ag_scale_chunk_dst.view(
+                    args.p2p_chunks_per_source,
+                    args.tp_size,
+                    direct_tokens_per_chunk,
+                    args.hidden // 32,
+                )
+                .permute(1, 0, 2, 3)
+                .reshape(args.tokens, args.hidden // 32)
+            )
+            replay_checks = {
+                "direct_replay_values_byte_mismatches": int(
+                    (
+                        direct_values_logical.view(torch.uint8)
+                        != direct_replay_q_ref.view(torch.uint8)
+                    )
+                    .sum()
+                    .item()
+                ),
+                "direct_replay_scale_byte_mismatches": int(
+                    (
+                        direct_scales_logical.view(torch.uint8)
+                        != direct_replay_scale_ref.view(torch.uint8)
+                    )
+                    .sum()
+                    .item()
+                ),
+                "direct_replay_output_byte_mismatches": int(
+                    (
+                        holders[direct_replay_metric].view(torch.uint8)
+                        != direct_replay_stage1_ref.view(torch.uint8)
+                    )
+                    .sum()
+                    .item()
+                ),
+                "direct_replay_ready_mismatches": int(
+                    (
+                        custom_ag_ready
+                        != signed_i32((1 << dependency_count) - 1)
+                    )
+                    .sum()
+                    .item()
+                ),
+            }
+            queue_head_expected = torch.tensor(
+                [
+                    (
+                        (count + args.ready_queue_workers - 1)
+                        // args.ready_queue_workers
+                    )
+                    * args.ready_queue_workers
+                    for _ in range(args.inter_dim // args.tile_n)
+                    for count in custom_ag_eligible_stage_work_counts
+                ],
+                dtype=torch.int32,
+                device=device,
+            )
+            replay_checks["direct_replay_queue_mismatches"] = int(
+                (
+                    source_work_queue[: queue_head_expected.numel()]
+                    != queue_head_expected
+                )
+                .sum()
+                .item()
+            )
+            correctness.update(replay_checks)
+            if any(replay_checks.values()):
+                raise AssertionError(
+                    f"Stage1 direct replay state mismatch: {correctness}"
+                )
+
         summary = summarize(samples_by_metric)
         local_tokens = args.tokens // world
         bf16_bytes = local_tokens * args.hidden * 2
@@ -3463,6 +4242,10 @@ def main():
                 "rounds": args.rounds,
                 "iterations": args.iterations,
                 "warmup_replays": args.warmup_replays,
+                "direct_replay_skew_us": args.direct_replay_skew_us,
+                "direct_replay_skew_iterations": (
+                    args.direct_replay_skew_iterations
+                ),
                 "eager_timing": args.eager_timing,
                 "source_schedule_expert_batch": (
                     args.source_schedule_expert_batch

@@ -26,7 +26,10 @@ void moe_sorting_opus_fwd(aiter_tensor_t& topk_ids,
                           int dispatch_policy                             = 0,
                           std::optional<aiter_tensor_t> local_topk_ids   = std::nullopt,
                           std::optional<aiter_tensor_t> m_indices        = std::nullopt,
-                          std::optional<aiter_tensor_t> reverse_sorted   = std::nullopt);
+                          std::optional<aiter_tensor_t> reverse_sorted   = std::nullopt,
+                          int stage_order_rank                           = -1,
+                          int stage_order_source_count                   = 1,
+                          int stage_order_chunks_per_source              = 1);
 
 #ifdef MOE_SORTING_OPUS_IMPL
 // ============================================================================
@@ -446,6 +449,13 @@ struct MoeSortingHostArgs
     // Besides, we require inter_dim to be multiple of 16 byte(make sure when alloc ws for fmoe)
     opus::index_t moe_buf_interm_dim; // p_moe_buf interm_dim
     opus::index_t moe_buf_elem_bytes; // p_moe_buf byte size(8bit, 16bit, 32bit, etc.)
+
+    // Optional Stage1 arrival order. When enabled, the multiphase writer keeps
+    // the same expert bins/padding but visits tokens as local source first,
+    // followed by every remote source chunk in chunk-major order.
+    opus::index_t stage_order_rank;
+    opus::index_t stage_order_source_count;
+    opus::index_t stage_order_chunks_per_source;
 
 };
 
@@ -2656,6 +2666,30 @@ OPUS_H constexpr auto moe_sorting_get_smem_size_p23(int num_experts_, bool emit_
             local_expert_id_elem) *
            sizeof(int);
 }
+
+OPUS_D opus::index_t moe_sorting_stage_order_pack(opus::index_t ordered_pack,
+                                                   opus::index_t rank,
+                                                   opus::index_t tokens_per_source_packs,
+                                                   opus::mdiv chunk_packs_mdiv,
+                                                   opus::mdiv remote_sources_mdiv)
+{
+    if(rank < 0)
+        return ordered_pack;
+    if(ordered_pack < tokens_per_source_packs)
+        return rank * tokens_per_source_packs + ordered_pack;
+
+    uint32_t segment;
+    uint32_t offset;
+    chunk_packs_mdiv.divmod(
+        static_cast<uint32_t>(ordered_pack - tokens_per_source_packs), segment, offset);
+    uint32_t chunk;
+    uint32_t remote_index;
+    remote_sources_mdiv.divmod(segment, chunk, remote_index);
+    const uint32_t source = remote_index >= static_cast<uint32_t>(rank)
+                                ? remote_index + 1
+                                : remote_index;
+    return source * tokens_per_source_packs + chunk * chunk_packs_mdiv.divisor + offset;
+}
 } // namespace impl
 
 // token count cumsum
@@ -2695,6 +2729,10 @@ struct MoeSortingMultiPhaseKernel_P23
         opus::index_t mesh_stride; // mesh_stride for p_expert_mesh
         opus::mdiv unit_size_mdiv;
         opus::mdiv topk_mdiv;
+        opus::index_t stage_order_rank;
+        opus::index_t stage_tokens_per_source_packs;
+        opus::mdiv stage_chunk_packs_mdiv;
+        opus::mdiv stage_remote_sources_mdiv;
         // NOTE:
         // moe_buf_* is a 2d ws buffer used for the following fmoe kernel
         // arranged as row*col, where row=tokens(or local_token), col=interm_dim
@@ -2729,6 +2767,20 @@ struct MoeSortingMultiPhaseKernel_P23
         k.mesh_stride    = impl::moe_sorting_mp_mesh_stride(h.tokens);
         k.unit_size_mdiv = opus::mdiv{static_cast<uint32_t>(h.unit_size)};
         k.topk_mdiv      = opus::mdiv{static_cast<uint32_t>(h.topk)};
+
+        constexpr opus::index_t index_pack = Problem::SubTokenTile;
+        k.stage_order_rank                  = h.stage_order_rank;
+        const opus::index_t tokens_per_source =
+            h.stage_order_rank >= 0 ? h.tokens / h.stage_order_source_count : h.tokens;
+        const opus::index_t tokens_per_chunk = h.stage_order_rank >= 0
+                                                        ? tokens_per_source /
+                                                              h.stage_order_chunks_per_source
+                                                        : tokens_per_source;
+        k.stage_tokens_per_source_packs = tokens_per_source / index_pack;
+        k.stage_chunk_packs_mdiv =
+            opus::mdiv{static_cast<uint32_t>(tokens_per_chunk / index_pack)};
+        k.stage_remote_sources_mdiv = opus::mdiv{static_cast<uint32_t>(
+            h.stage_order_rank >= 0 ? h.stage_order_source_count - 1 : 1)};
 
         k.moe_buf_interm_dim = h.moe_buf_interm_dim;
         k.moe_buf_elem_bytes = h.moe_buf_elem_bytes;
@@ -3023,10 +3075,17 @@ struct MoeSortingMultiPhaseKernel_P23
             for(int i = 0; i < loops; i++)
             {
                 int i_token_pack = i * kBlockSize + threadIdx.x;
+                const int physical_token_pack = impl::moe_sorting_stage_order_pack(
+                    i_token_pack,
+                    kargs.stage_order_rank,
+                    kargs.stage_tokens_per_source_packs,
+                    kargs.stage_chunk_packs_mdiv,
+                    kargs.stage_remote_sources_mdiv);
                 r_t x_v          = 0;
                 if(i_token_pack < (tokens + index_pack - 1) / index_pack)
                 {
-                    x_v = reinterpret_cast<r_t*>(p_expert_mesh + eid * mesh_stride)[i_token_pack];
+                    x_v = reinterpret_cast<r_t*>(p_expert_mesh + eid * mesh_stride)
+                        [physical_token_pack];
                 }
 
                 r_t x_r;
@@ -3135,8 +3194,7 @@ struct MoeSortingMultiPhaseKernel_P23
                             constexpr auto j = j_.value;
                             // int i_token = i * kBlockSize * index_pack + threadIdx.x + j *
                             // kBlockSize;
-                            int i_token =
-                                i * kBlockSize * index_pack + threadIdx.x * index_pack + j;
+                            int i_token = physical_token_pack * index_pack + j;
 
                             if(i_show[j])
                             {

@@ -574,6 +574,7 @@ def compile_flydsl_moe_stage1(
     v2_output_layout: bool = False,
     source_ready_wait: bool = False,
     source_ready_chunk_major_a: bool = False,
+    source_ready_chunk_major_scale: bool = False,
     source_ready_source_count: int = 1,
     source_ready_chunks_per_source: int = 1,
     source_ready_k_batch_wait: bool = False,
@@ -645,6 +646,7 @@ def compile_flydsl_moe_stage1(
             v2_output_layout=v2_output_layout,
             source_ready_wait=source_ready_wait,
             source_ready_chunk_major_a=source_ready_chunk_major_a,
+            source_ready_chunk_major_scale=source_ready_chunk_major_scale,
             source_ready_source_count=source_ready_source_count,
             source_ready_chunks_per_source=source_ready_chunks_per_source,
             source_ready_k_batch_wait=source_ready_k_batch_wait,
@@ -1448,6 +1450,7 @@ def _flydsl_moe_stage1_impl(
     source_work_queue: torch.Tensor | None = None,
     source_count: int = 0,
     source_ready_chunk_major_a: bool = False,
+    source_ready_chunk_major_scale: bool = False,
     source_ready_source_count: int = 1,
     source_ready_chunks_per_source: int = 1,
     source_ready_k_batch_wait: bool = False,
@@ -1548,6 +1551,8 @@ def _flydsl_moe_stage1_impl(
             raise ValueError(
                 "chunk-major A geometry must match the ready dependency count"
             )
+        if source_ready_chunk_major_scale and not source_ready_chunk_major_a:
+            raise ValueError("chunk-major raw scale requires chunk-major A")
         if source_ready_k_chunks:
             if (
                 source_count
@@ -1833,6 +1838,7 @@ def _flydsl_moe_stage1_impl(
     if source_ready_chunk_major_a:
         compile_kwargs.update(
             source_ready_chunk_major_a=True,
+            source_ready_chunk_major_scale=source_ready_chunk_major_scale,
             source_ready_source_count=source_ready_source_count,
             source_ready_chunks_per_source=source_ready_chunks_per_source,
         )
@@ -2049,6 +2055,7 @@ def flydsl_moe_stage1(
     source_work_queue: torch.Tensor | None = None,
     source_count: int = 0,
     source_ready_chunk_major_a: bool = False,
+    source_ready_chunk_major_scale: bool = False,
     source_ready_source_count: int = 1,
     source_ready_chunks_per_source: int = 1,
     source_ready_k_batch_wait: bool = False,
@@ -2123,6 +2130,7 @@ def flydsl_moe_stage1(
         source_work_queue=source_work_queue,
         source_count=source_count,
         source_ready_chunk_major_a=source_ready_chunk_major_a,
+        source_ready_chunk_major_scale=source_ready_chunk_major_scale,
         source_ready_source_count=source_ready_source_count,
         source_ready_chunks_per_source=source_ready_chunks_per_source,
         source_ready_k_batch_wait=source_ready_k_batch_wait,

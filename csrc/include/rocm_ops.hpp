@@ -544,6 +544,15 @@ namespace py = pybind11;
           py::arg("out"),                                                            \
           py::arg("dim"),                                                            \
           py::arg("block_limit"));                                                   \
+    m.def("all_gather_reg_limited_pair",                                             \
+          &aiter::all_gather_reg_limited_pair,                                        \
+          py::arg("_fa"),                                                            \
+          py::arg("inp0"),                                                           \
+          py::arg("out0"),                                                           \
+          py::arg("inp1"),                                                           \
+          py::arg("out1"),                                                           \
+          py::arg("dim"),                                                            \
+          py::arg("block_limit"));                                                   \
     m.def("all_gather_unreg",                                                        \
           &aiter::all_gather_unreg,                                                  \
           py::arg("_fa"),                                                            \
@@ -1459,7 +1468,10 @@ namespace py = pybind11;
           py::arg("dispatch_policy")   = 0,            \
           py::arg("local_topk_ids")    = std::nullopt, \
           py::arg("m_indices")         = std::nullopt, \
-          py::arg("reverse_sorted")    = std::nullopt);
+          py::arg("reverse_sorted")    = std::nullopt, \
+          py::arg("stage_order_rank")  = -1,           \
+          py::arg("stage_order_source_count") = 1,     \
+          py::arg("stage_order_chunks_per_source") = 1);
 
 #define PA_SPARSE_PREFILL_OPUS_PYBIND       \
     m.def("pa_sparse_prefill_opus_fwd",     \
