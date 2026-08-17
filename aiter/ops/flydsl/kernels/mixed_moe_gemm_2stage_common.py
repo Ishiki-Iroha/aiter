@@ -3142,6 +3142,9 @@ def compile_mixed_moe_gemm1_common(
 
                 e_vec = e_vec_s1
                 e_vec_sk = 2
+                epilog_store_alignment = (
+                    e_vec * out_elem_bytes
+                ) & -(e_vec * out_elem_bytes)
                 cshuffle_nlane = min(32, tile_n // e_vec)
                 cshuffle_nlane_sk = min(32, tile_n // e_vec_sk)
 
@@ -3418,7 +3421,7 @@ def compile_mixed_moe_gemm1_common(
                         llvm.StoreOp(
                             frag_v,
                             out_ptr_v,
-                            alignment=e_vec * out_elem_bytes,
+                            alignment=epilog_store_alignment,
                             nontemporal=True,
                         )
 
