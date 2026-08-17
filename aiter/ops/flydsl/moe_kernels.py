@@ -572,6 +572,19 @@ def compile_flydsl_moe_stage1(
     xcd_swizzle: int = 0,
     k_wave: int = 1,
     v2_output_layout: bool = False,
+    source_ready_wait: bool = False,
+    source_ready_chunk_major_a: bool = False,
+    source_ready_source_count: int = 1,
+    source_ready_chunks_per_source: int = 1,
+    source_ready_k_batch_wait: bool = False,
+    source_ready_k_major_a: bool = False,
+    source_ready_k_chunks: int = 0,
+    source_ready_k_sources: int = 1,
+    source_ready_queue_workers: int = 0,
+    source_ready_queue_rounds: int = 0,
+    source_ready_queue_eligible: bool = False,
+    source_ready_queue_stage_counts: tuple[int, ...] = (),
+    source_ready_queue_stage_masks: tuple[int, ...] = (),
 ):
     """Compile stage1 kernel (cached via underlying lru_cache)."""
     # a16w4 (bf16 A x fp4 W) SiTUv2: build the ported gemm1 (moe_2stage_a16wmix),
@@ -630,6 +643,19 @@ def compile_flydsl_moe_stage1(
             xcd_swizzle=xcd_swizzle,
             k_wave=k_wave,
             v2_output_layout=v2_output_layout,
+            source_ready_wait=source_ready_wait,
+            source_ready_chunk_major_a=source_ready_chunk_major_a,
+            source_ready_source_count=source_ready_source_count,
+            source_ready_chunks_per_source=source_ready_chunks_per_source,
+            source_ready_k_batch_wait=source_ready_k_batch_wait,
+            source_ready_k_major_a=source_ready_k_major_a,
+            source_ready_k_chunks=source_ready_k_chunks,
+            source_ready_k_sources=source_ready_k_sources,
+            source_ready_queue_workers=source_ready_queue_workers,
+            source_ready_queue_rounds=source_ready_queue_rounds,
+            source_ready_queue_eligible=source_ready_queue_eligible,
+            source_ready_queue_stage_counts=source_ready_queue_stage_counts,
+            source_ready_queue_stage_masks=source_ready_queue_stage_masks,
         )
     elif a_dtype == "bf16" and b_dtype == "int4":
         # a16wi4: bf16 activations, int4 weights with groupwise scale
@@ -806,16 +832,29 @@ def _s1_args_fp4(
     n_in,
     k_in,
     size_expert_ids_in,
+    work_tiles,
     dev,
     bias=None,
     stream=None,
     swiglu_limit=float("inf"),
     pass_swiglu_limit: bool = True,
+    source_ready=None,
+    tile_source_masks=None,
+    tile_schedule=None,
+    source_work_queue=None,
 ):
     empty_f32 = torch.empty(0, device=dev, dtype=torch.float32)
     _bias = bias if bias is not None else empty_f32
     if stream is None:
         stream = torch.cuda.current_stream()
+    _source_ready = sorted_ids if source_ready is None else source_ready
+    _tile_source_masks = (
+        sorted_expert_ids if tile_source_masks is None else tile_source_masks
+    )
+    _tile_schedule = sorted_expert_ids if tile_schedule is None else tile_schedule
+    _source_work_queue = (
+        sorted_expert_ids if source_work_queue is None else source_work_queue
+    )
     args = (
         ptr_arg(out),
         ptr_arg(a),
@@ -832,6 +871,11 @@ def _s1_args_fp4(
         n_in,
         k_in,
         size_expert_ids_in,
+        work_tiles,
+        ptr_arg(_source_ready),
+        ptr_arg(_tile_source_masks),
+        ptr_arg(_tile_schedule),
+        ptr_arg(_source_work_queue),
     )
     if pass_swiglu_limit:
         return args + (float(swiglu_limit), stream)
@@ -1398,6 +1442,23 @@ def _flydsl_moe_stage1_impl(
     swiglu_limit: float | None = None,
     k_wave: int = 1,
     v2_output_layout: bool = False,
+    source_ready: torch.Tensor | None = None,
+    tile_source_masks: torch.Tensor | None = None,
+    tile_schedule: torch.Tensor | None = None,
+    source_work_queue: torch.Tensor | None = None,
+    source_count: int = 0,
+    source_ready_chunk_major_a: bool = False,
+    source_ready_source_count: int = 1,
+    source_ready_chunks_per_source: int = 1,
+    source_ready_k_batch_wait: bool = False,
+    source_ready_k_major_a: bool = False,
+    source_ready_k_chunks: int = 0,
+    source_ready_k_sources: int = 1,
+    source_work_count: int = 0,
+    source_ready_queue_workers: int = 0,
+    source_ready_queue_eligible: bool = False,
+    source_ready_queue_stage_counts: tuple[int, ...] = (),
+    source_ready_queue_stage_masks: tuple[int, ...] = (),
     _compile_kernel=compile_flydsl_moe_stage1,
     _build_mx_args=_s1_args_fp4,
 ):
@@ -1453,6 +1514,96 @@ def _flydsl_moe_stage1_impl(
     _v2_output_layout = _fuse_any_quant and not _is_splitk and v2_output_layout
 
     dev = a.device
+    ready_args = (source_ready, tile_source_masks, tile_schedule)
+    if any(value is None for value in ready_args) and any(
+        value is not None for value in ready_args
+    ):
+        raise ValueError(
+            "source_ready, tile_source_masks, and tile_schedule must be "
+            "provided together"
+        )
+    if source_ready is not None:
+        if a_dtype != "fp8" or b_dtype != "fp4":
+            raise ValueError("source-ready wait currently supports only A8W4 stage1")
+        if (
+            source_ready.dtype != torch.int32
+            or tile_source_masks.dtype != torch.int32
+            or tile_schedule.dtype != torch.int32
+        ):
+            raise TypeError("source-ready tensors must be int32")
+        if (
+            source_ready.device != dev
+            or tile_source_masks.device != dev
+            or tile_schedule.device != dev
+        ):
+            raise ValueError("source-ready tensors must be on the GEMM device")
+        if source_count <= 0 or source_count > 32:
+            raise ValueError("source_count must be in [1, 32] when waiting")
+        if source_ready_chunk_major_a and (
+            source_ready_source_count <= 1
+            or source_ready_chunks_per_source <= 1
+            or source_ready_source_count * source_ready_chunks_per_source
+            != source_count
+        ):
+            raise ValueError(
+                "chunk-major A geometry must match the ready dependency count"
+            )
+        if source_ready_k_chunks:
+            if (
+                source_count
+                != source_ready_k_sources * source_ready_k_chunks
+                or model_dim % source_ready_k_chunks
+                or (model_dim // source_ready_k_chunks) % tile_k
+            ):
+                raise ValueError(
+                    "K-ready chunk geometry must divide model_dim into tile-K chunks"
+                )
+        elif (source_ready_k_batch_wait or source_ready_k_major_a) and (
+            k_batch <= 1 or source_count != k_batch
+        ):
+            raise ValueError("K-batch ready geometry must match split-K")
+        if source_ready.numel() < 1:
+            raise ValueError("source_ready must contain one ready bitmask")
+        if tile_source_masks.numel() < sorted_expert_ids.numel():
+            raise ValueError("tile_source_masks must contain one mask per GEMM tile")
+        if tile_schedule.numel() < sorted_expert_ids.numel():
+            raise ValueError("tile_schedule must contain one index per GEMM tile")
+        if source_work_count < 0 or source_work_count > sorted_expert_ids.numel():
+            raise ValueError("source_work_count is outside the GEMM tile range")
+        if source_ready_queue_workers:
+            if (
+                source_work_queue is None
+                or source_work_queue.dtype != torch.int32
+                or source_work_queue.device != dev
+                or source_work_queue.numel() < 1
+                or source_ready_queue_workers <= 0
+                or persist_m != 1
+                or k_batch != 1
+            ):
+                raise ValueError(
+                    "ready queue requires a device int32 queue, positive workers, "
+                    "persist_m=1, and k_batch=1"
+                )
+            if source_ready_queue_eligible and source_work_count <= 0:
+                raise ValueError(
+                    "ready-eligible queue requires an explicit positive work count"
+                )
+            if source_ready_queue_eligible and (
+                len(source_ready_queue_stage_counts) < 2
+                or len(source_ready_queue_stage_masks)
+                != len(source_ready_queue_stage_counts)
+                or any(count <= 0 for count in source_ready_queue_stage_counts)
+                or any(mask == 0 for mask in source_ready_queue_stage_masks)
+                or sum(source_ready_queue_stage_counts) != source_work_count
+            ):
+                raise ValueError(
+                    "ready-eligible stage counts must be positive and sum to "
+                    "source_work_count"
+                )
+        elif source_work_queue is not None:
+            raise ValueError("source_work_queue requires queue workers")
+        elif source_ready_queue_eligible:
+            raise ValueError("ready-eligible selection requires queue workers")
     _is_a16w4 = a_dtype == "bf16" and b_dtype == "fp4"
     if _is_a16w4:
         # a16w4 (bf16 A x fp4 W): ported gemm1 -> bf16 sorted intermediate,
@@ -1501,6 +1652,15 @@ def _flydsl_moe_stage1_impl(
     # (bf16 x mxfp4) and a8w4 (fp8 x mxfp4); a4w4 is unaffected.
     if b_dtype == "fp4" and a_dtype in ("bf16", "fp8"):
         tile_n = resolve_flydsl_stage1_tile_n(inter_dim, tile_n)
+    queue_heads_per_n = (
+        len(source_ready_queue_stage_counts)
+        if source_ready_queue_eligible
+        else 1
+    )
+    if source_ready_queue_workers and source_work_queue.numel() < (
+        (inter_dim + tile_n - 1) // tile_n * queue_heads_per_n
+    ):
+        raise ValueError("source_work_queue needs one head per N tile")
     _splitk_fp4 = _is_splitk and _need_fp4
     _gui_sk = gate_up_interleave and _is_splitk
     _gui_sk_fused = _gui_sk and _fuse_any_quant
@@ -1607,6 +1767,7 @@ def _flydsl_moe_stage1_impl(
             _n_in,
             _k_in,
             _grid_y,
+            source_work_count or _grid_y,
             dev,
             bias=(
                 kernel_bias.view(-1)
@@ -1614,6 +1775,10 @@ def _flydsl_moe_stage1_impl(
                 else torch.empty(0, device=dev)
             ),
             swiglu_limit=_swiglu_limit_val,
+            source_ready=source_ready,
+            tile_source_masks=tile_source_masks,
+            tile_schedule=tile_schedule,
+            source_work_queue=source_work_queue,
         )
     else:
         args = _s1_args_std(
@@ -1659,7 +1824,47 @@ def _flydsl_moe_stage1_impl(
         "a_scale_one": a_scale_one,
         "xcd_swizzle": xcd_swizzle,
         "k_wave": k_wave,
+        "source_ready_wait": (
+            source_ready is not None
+            and tile_source_masks is not None
+            and tile_schedule is not None
+        ),
     }
+    if source_ready_chunk_major_a:
+        compile_kwargs.update(
+            source_ready_chunk_major_a=True,
+            source_ready_source_count=source_ready_source_count,
+            source_ready_chunks_per_source=source_ready_chunks_per_source,
+        )
+    if (
+        source_ready_k_batch_wait
+        or source_ready_k_major_a
+        or source_ready_k_chunks
+    ):
+        compile_kwargs.update(
+            source_ready_k_batch_wait=source_ready_k_batch_wait,
+            source_ready_k_major_a=source_ready_k_major_a,
+            source_ready_k_chunks=source_ready_k_chunks,
+            source_ready_k_sources=source_ready_k_sources,
+        )
+    if source_ready_queue_workers:
+        queue_rounds = (
+            sum(
+                (count + source_ready_queue_workers - 1)
+                // source_ready_queue_workers
+                for count in source_ready_queue_stage_counts
+            )
+            if source_ready_queue_eligible
+            else (_grid_y + source_ready_queue_workers - 1)
+            // source_ready_queue_workers
+        )
+        compile_kwargs.update(
+            source_ready_queue_workers=source_ready_queue_workers,
+            source_ready_queue_rounds=queue_rounds,
+            source_ready_queue_eligible=source_ready_queue_eligible,
+            source_ready_queue_stage_counts=source_ready_queue_stage_counts,
+            source_ready_queue_stage_masks=source_ready_queue_stage_masks,
+        )
     # The injected FHMoE compiler does not implement the v2 sorted-row layout.
     if _v2_output_layout:
         compile_kwargs["v2_output_layout"] = True
@@ -1838,6 +2043,23 @@ def flydsl_moe_stage1(
     swiglu_limit: float | None = None,
     k_wave: int = 1,
     v2_output_layout: bool = False,
+    source_ready: torch.Tensor | None = None,
+    tile_source_masks: torch.Tensor | None = None,
+    tile_schedule: torch.Tensor | None = None,
+    source_work_queue: torch.Tensor | None = None,
+    source_count: int = 0,
+    source_ready_chunk_major_a: bool = False,
+    source_ready_source_count: int = 1,
+    source_ready_chunks_per_source: int = 1,
+    source_ready_k_batch_wait: bool = False,
+    source_ready_k_major_a: bool = False,
+    source_ready_k_chunks: int = 0,
+    source_ready_k_sources: int = 1,
+    source_work_count: int = 0,
+    source_ready_queue_workers: int = 0,
+    source_ready_queue_eligible: bool = False,
+    source_ready_queue_stage_counts: tuple[int, ...] = (),
+    source_ready_queue_stage_masks: tuple[int, ...] = (),
 ):
     """Fused gate+up GEMM (MOE stage1).
 
@@ -1895,6 +2117,23 @@ def flydsl_moe_stage1(
         swiglu_limit=swiglu_limit,
         k_wave=k_wave,
         v2_output_layout=v2_output_layout,
+        source_ready=source_ready,
+        tile_source_masks=tile_source_masks,
+        tile_schedule=tile_schedule,
+        source_work_queue=source_work_queue,
+        source_count=source_count,
+        source_ready_chunk_major_a=source_ready_chunk_major_a,
+        source_ready_source_count=source_ready_source_count,
+        source_ready_chunks_per_source=source_ready_chunks_per_source,
+        source_ready_k_batch_wait=source_ready_k_batch_wait,
+        source_ready_k_major_a=source_ready_k_major_a,
+        source_ready_k_chunks=source_ready_k_chunks,
+        source_ready_k_sources=source_ready_k_sources,
+        source_work_count=source_work_count,
+        source_ready_queue_workers=source_ready_queue_workers,
+        source_ready_queue_eligible=source_ready_queue_eligible,
+        source_ready_queue_stage_counts=source_ready_queue_stage_counts,
+        source_ready_queue_stage_masks=source_ready_queue_stage_masks,
     )
 
 

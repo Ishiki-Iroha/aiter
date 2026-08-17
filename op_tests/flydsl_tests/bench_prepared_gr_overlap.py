@@ -20,6 +20,7 @@ from aiter.ops.flydsl.kernels.mega_moe.gr_overlap_proof import (
     STATE_GEMM_TILES,
     STATE_OVERLAP_SEEN,
     STATE_RELAY_PASSES,
+    STATE_WORK_HEAD,
     STATE_WORDS,
     prepared_gr_overlap_kernel,
     suggested_relay_stride,
@@ -218,9 +219,13 @@ def main():
     native_out, native_scale = make_outputs(args, device)
     g_out, g_scale = make_outputs(args, device)
     gr_out, gr_scale = make_outputs(args, device)
+    dynamic_out, dynamic_scale = make_outputs(args, device)
+    donation_out, donation_scale = make_outputs(args, device)
     state_g = torch.zeros(STATE_WORDS, dtype=torch.int32, device=device)
     state_r = torch.zeros_like(state_g)
     state_gr = torch.zeros_like(state_g)
+    state_dynamic = torch.zeros_like(state_g)
+    state_donation = torch.zeros_like(state_g)
     ready_all = torch.ones(1, dtype=torch.int32, device=device)
 
     common = {
@@ -324,6 +329,58 @@ def main():
             **common,
         )
 
+    def reset_work_head(state):
+        state[STATE_WORK_HEAD : STATE_WORK_HEAD + 1].zero_()
+
+    def run_dynamic_gr():
+        reset_work_head(state_dynamic)
+        prepared_gr_overlap_kernel(
+            dynamic_out,
+            x,
+            weight,
+            x_scale,
+            weight_scale,
+            tile_row_base,
+            expert_ids,
+            dynamic_scale,
+            relay_src,
+            relay_dst,
+            state_dynamic,
+            ready_all,
+            args.rows,
+            torch.cuda.current_stream(),
+            g_workers=g_workers,
+            r_workers=r_workers,
+            relay_stride=relay_stride,
+            dynamic_g_queue=True,
+            **common,
+        )
+
+    def run_donation_gr():
+        reset_work_head(state_donation)
+        prepared_gr_overlap_kernel(
+            donation_out,
+            x,
+            weight,
+            x_scale,
+            weight_scale,
+            tile_row_base,
+            expert_ids,
+            donation_scale,
+            relay_src,
+            relay_dst,
+            state_donation,
+            ready_all,
+            args.rows,
+            torch.cuda.current_stream(),
+            g_workers=g_workers,
+            r_workers=r_workers,
+            relay_stride=relay_stride,
+            dynamic_g_queue=True,
+            donate_relay=True,
+            **common,
+        )
+
     # Eager correctness uses fresh state and deterministic output-scale padding.
     native_scale.zero_()
     run_native()
@@ -348,6 +405,20 @@ def main():
     torch.cuda.synchronize()
     gr_state = state_gr.cpu().tolist()
 
+    dynamic_scale.zero_()
+    relay_dst.zero_()
+    state_dynamic.zero_()
+    run_dynamic_gr()
+    torch.cuda.synchronize()
+    dynamic_state = state_dynamic.cpu().tolist()
+
+    donation_scale.zero_()
+    relay_dst.zero_()
+    state_donation.zero_()
+    run_donation_gr()
+    torch.cuda.synchronize()
+    donation_state = state_donation.cpu().tolist()
+
     correctness = {
         "g_output_byte_mismatches": int(
             (g_out.view(torch.uint8) != native_out.view(torch.uint8)).sum().item()
@@ -357,11 +428,31 @@ def main():
             (gr_out.view(torch.uint8) != native_out.view(torch.uint8)).sum().item()
         ),
         "gr_scale_byte_mismatches": int((gr_scale != native_scale).sum().item()),
+        "dynamic_output_byte_mismatches": int(
+            (dynamic_out.view(torch.uint8) != native_out.view(torch.uint8))
+            .sum()
+            .item()
+        ),
+        "dynamic_scale_byte_mismatches": int(
+            (dynamic_scale != native_scale).sum().item()
+        ),
+        "donation_output_byte_mismatches": int(
+            (donation_out.view(torch.uint8) != native_out.view(torch.uint8))
+            .sum()
+            .item()
+        ),
+        "donation_scale_byte_mismatches": int(
+            (donation_scale != native_scale).sum().item()
+        ),
         "relay_byte_mismatches": int((relay_dst != relay_src).sum().item()),
         "g_active_final": g_state[STATE_ACTIVE_G],
         "r_active_final": r_state[STATE_ACTIVE_R],
         "gr_active_g_final": gr_state[STATE_ACTIVE_G],
         "gr_active_r_final": gr_state[STATE_ACTIVE_R],
+        "dynamic_active_g_final": dynamic_state[STATE_ACTIVE_G],
+        "dynamic_active_r_final": dynamic_state[STATE_ACTIVE_R],
+        "donation_active_g_final": donation_state[STATE_ACTIVE_G],
+        "donation_active_r_final": donation_state[STATE_ACTIVE_R],
         "g_completed_mismatch": int(
             g_state[STATE_COMPLETED_G] != g_workers
         ),
@@ -374,11 +465,35 @@ def main():
         "gr_completed_r_mismatch": int(
             gr_state[STATE_COMPLETED_R] != r_workers
         ),
+        "dynamic_completed_g_mismatch": int(
+            dynamic_state[STATE_COMPLETED_G] != g_workers
+        ),
+        "dynamic_completed_r_mismatch": int(
+            dynamic_state[STATE_COMPLETED_R] != r_workers
+        ),
+        "donation_completed_g_mismatch": int(
+            donation_state[STATE_COMPLETED_G] != launch_workers
+        ),
+        "donation_completed_r_mismatch": int(
+            donation_state[STATE_COMPLETED_R] != r_workers
+        ),
         "g_tile_count_mismatch": int(
             g_state[STATE_GEMM_TILES] != total_work
         ),
         "gr_tile_count_mismatch": int(
             gr_state[STATE_GEMM_TILES] != total_work
+        ),
+        "dynamic_tile_count_mismatch": int(
+            dynamic_state[STATE_GEMM_TILES] != total_work
+        ),
+        "donation_tile_count_mismatch": int(
+            donation_state[STATE_GEMM_TILES] != total_work
+        ),
+        "dynamic_work_head_mismatch": int(
+            dynamic_state[STATE_WORK_HEAD] != total_work + g_workers
+        ),
+        "donation_work_head_mismatch": int(
+            donation_state[STATE_WORK_HEAD] != total_work + launch_workers
         ),
         "r_pass_count_mismatch": int(
             r_state[STATE_RELAY_PASSES]
@@ -391,11 +506,18 @@ def main():
         "gr_overlap_not_seen": int(
             gr_state[STATE_OVERLAP_SEEN] <= 0
         ),
+        "dynamic_overlap_not_seen": int(
+            dynamic_state[STATE_OVERLAP_SEEN] <= 0
+        ),
+        "donation_overlap_not_seen": int(
+            donation_state[STATE_OVERLAP_SEEN] <= 0
+        ),
     }
     if any(correctness.values()):
         raise AssertionError(
             f"prepared G||R proof correctness failed: {correctness}; "
-            f"g_state={g_state}, r_state={r_state}, gr_state={gr_state}"
+            f"g_state={g_state}, r_state={r_state}, gr_state={gr_state}, "
+            f"dynamic_state={dynamic_state}, donation_state={donation_state}"
         )
 
     graphs = {
@@ -403,6 +525,8 @@ def main():
         "g_worker_only": capture(run_g_only, args.warmup_replays),
         "r_worker_only": capture(run_r_only, args.warmup_replays),
         "prepared_g_parallel_r": capture(run_gr, args.warmup_replays),
+        "dynamic_fixed_roles": capture(run_dynamic_gr, args.warmup_replays),
+        "relay_to_g_donation": capture(run_donation_gr, args.warmup_replays),
     }
     samples = {name: [] for name in graphs}
     order = list(graphs)
@@ -416,6 +540,8 @@ def main():
     g_worker_us = summary["g_worker_only"]["median_us"]
     r_worker_us = summary["r_worker_only"]["median_us"]
     gr_us = summary["prepared_g_parallel_r"]["median_us"]
+    dynamic_us = summary["dynamic_fixed_roles"]["median_us"]
+    donation_us = summary["relay_to_g_donation"]["median_us"]
     overlap_saved_us = g_worker_us + r_worker_us - gr_us
     analysis = {
         "g_integration_overhead_ratio": g_worker_us / g_native_us - 1.0,
@@ -424,6 +550,9 @@ def main():
         / min(g_worker_us, r_worker_us),
         "gr_over_ideal_us": gr_us - max(g_worker_us, r_worker_us),
         "gr_vs_g_worker_slowdown_ratio": gr_us / g_worker_us - 1.0,
+        "dynamic_queue_vs_static_ratio": dynamic_us / gr_us - 1.0,
+        "donation_vs_dynamic_improvement_ratio": 1.0 - donation_us / dynamic_us,
+        "donation_vs_static_improvement_ratio": 1.0 - donation_us / gr_us,
     }
     report = {
         "config": {
@@ -439,7 +568,13 @@ def main():
             "logical_relay_bytes": args.relay_bytes * args.relay_repeats,
         },
         "correctness": correctness,
-        "state": {"g": g_state, "r": r_state, "gr": gr_state},
+        "state": {
+            "g": g_state,
+            "r": r_state,
+            "gr": gr_state,
+            "dynamic": dynamic_state,
+            "donation": donation_state,
+        },
         "summary": summary,
         "analysis": analysis,
     }
@@ -450,6 +585,9 @@ def main():
         f"g_worker={g_worker_us:.3f}us "
         f"r_worker={r_worker_us:.3f}us "
         f"g_parallel_r={gr_us:.3f}us "
+        f"dynamic_fixed={dynamic_us:.3f}us "
+        f"donation={donation_us:.3f}us "
+        f"donation_gain={analysis['donation_vs_dynamic_improvement_ratio']:.4f} "
         f"g_overhead={analysis['g_integration_overhead_ratio']:.4f} "
         f"hidden={analysis['shorter_role_hidden_fraction']:.4f} "
         f"union_over_ideal={analysis['gr_over_ideal_us']:.3f}us",

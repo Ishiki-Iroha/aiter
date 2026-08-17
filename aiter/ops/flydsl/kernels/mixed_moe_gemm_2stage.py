@@ -57,6 +57,19 @@ def compile_mixed_moe_gemm1(
     xcd_swizzle: int = 0,
     k_wave: int = 1,
     v2_output_layout: bool = False,
+    source_ready_wait: bool = False,
+    source_ready_chunk_major_a: bool = False,
+    source_ready_source_count: int = 1,
+    source_ready_chunks_per_source: int = 1,
+    source_ready_k_batch_wait: bool = False,
+    source_ready_k_major_a: bool = False,
+    source_ready_k_chunks: int = 0,
+    source_ready_k_sources: int = 1,
+    source_ready_queue_workers: int = 0,
+    source_ready_queue_rounds: int = 0,
+    source_ready_queue_eligible: bool = False,
+    source_ready_queue_stage_counts: tuple[int, ...] = (),
+    source_ready_queue_stage_masks: tuple[int, ...] = (),
 ):
     """Compile an ordinary stage1 MoE kernel."""
     return compile_mixed_moe_gemm1_common(
@@ -88,6 +101,19 @@ def compile_mixed_moe_gemm1(
         xcd_swizzle=xcd_swizzle,
         k_wave=k_wave,
         v2_output_layout=v2_output_layout,
+        source_ready_wait=source_ready_wait,
+        source_ready_chunk_major_a=source_ready_chunk_major_a,
+        source_ready_source_count=source_ready_source_count,
+        source_ready_chunks_per_source=source_ready_chunks_per_source,
+        source_ready_k_batch_wait=source_ready_k_batch_wait,
+        source_ready_k_major_a=source_ready_k_major_a,
+        source_ready_k_chunks=source_ready_k_chunks,
+        source_ready_k_sources=source_ready_k_sources,
+        source_ready_queue_workers=source_ready_queue_workers,
+        source_ready_queue_rounds=source_ready_queue_rounds,
+        source_ready_queue_eligible=source_ready_queue_eligible,
+        source_ready_queue_stage_counts=source_ready_queue_stage_counts,
+        source_ready_queue_stage_masks=source_ready_queue_stage_masks,
     )
 
 

@@ -1301,6 +1301,31 @@ class CustomAllreduce:
             )
         return out
 
+    def all_gather_reg_limited(
+        self,
+        inp: torch.Tensor,
+        out: torch.Tensor = None,
+        dim: int = 0,
+        block_limit: int = 80,
+    ):
+        if out is None:
+            out = torch.empty(
+                self._allgather_out_shape(inp, dim),
+                dtype=inp.dtype,
+                device=inp.device,
+            )
+        assert is_weak_contiguous(out), "output tensor is not weak-contiguous"
+        if not 1 <= block_limit <= 128:
+            raise ValueError("all-gather block limit must be in [1, 128]")
+        ops.all_gather_reg_limited(
+            self._ptr,
+            inp,
+            out,
+            dim,
+            block_limit,
+        )
+        return out
+
     def all_gather_unreg(
         self, inp: torch.Tensor, out: torch.Tensor = None, dim: int = 0
     ):

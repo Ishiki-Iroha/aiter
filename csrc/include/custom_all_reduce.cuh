@@ -41,13 +41,14 @@ namespace aiter {
 enum class ReduceScatterSplitDim : int { kFirst = 0, kLast = 1, kMid = 2 };
 
 constexpr int kMaxBlocks = 80;
+constexpr int kSignalMaxBlocks = 128;
 // note: we don't want to use atomics for signals because peer atomics are no
 // supported on PCIe links
 struct Signal
 {
-    alignas(128) uint32_t start[kMaxBlocks][8];
-    alignas(128) uint32_t end[kMaxBlocks][8];
-    alignas(128) uint32_t _flag[kMaxBlocks]; // incremental flags for each rank
+    alignas(128) uint32_t start[kSignalMaxBlocks][8];
+    alignas(128) uint32_t end[kSignalMaxBlocks][8];
+    alignas(128) uint32_t _flag[kSignalMaxBlocks]; // incremental flags for each rank
 };
 
 #ifdef USE_ROCM
@@ -4005,7 +4006,13 @@ void dispatchReduceScatter(hipStream_t stream, T* input, T* output,
 
 template <typename T>
 void dispatchAllGather(
-    hipStream_t stream, T* input, T* output, int size, int last_dim_size, int gather_dim)
+    hipStream_t stream,
+    T* input,
+    T* output,
+    int size,
+    int last_dim_size,
+    int gather_dim,
+    int block_limit = 80)
 {
     RankData* ptrs = get_buffer_RD(stream, input);
     auto d         = 16 / sizeof(T);
@@ -4017,7 +4024,7 @@ void dispatchAllGather(
         if(size % d != 0)
         {
             int block_num = (size + 512 - 1) / 512;
-            dim3 grid(std::min(block_num, 80));
+            dim3 grid(std::min(block_num, block_limit));
             switch(world_size_)
             {
             case 8:
@@ -4040,7 +4047,7 @@ void dispatchAllGather(
             size /= d;
             int tnum_per_block = 512 / world_size_;
             int block_num      = (size + tnum_per_block - 1) / tnum_per_block;
-            dim3 grid(std::min(block_num, 80));
+            dim3 grid(std::min(block_num, block_limit));
             switch(world_size_)
             {
             case 8:
@@ -4064,7 +4071,7 @@ void dispatchAllGather(
         size /= d;
         int tnum_per_block = 512 / world_size_;
         int block_num      = (size + tnum_per_block - 1) / tnum_per_block;
-        dim3 grid(std::min(block_num, 80));
+        dim3 grid(std::min(block_num, block_limit));
         switch(world_size_)
         {
         case 8:

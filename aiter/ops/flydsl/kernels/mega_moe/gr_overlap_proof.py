@@ -16,6 +16,7 @@ from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm as llvm_d
 from flydsl.expr import arith
 from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr.typing import Vector as Vec
 
 from .. import communication_ops_utils as comm_ops
 from ..tensor_shim import _run_compiled
@@ -34,7 +35,8 @@ STATE_COMPLETED_G = 3
 STATE_COMPLETED_R = 4
 STATE_GEMM_TILES = 5
 STATE_RELAY_PASSES = 6
-STATE_WORDS = 7
+STATE_WORK_HEAD = 7
+STATE_WORDS = 8
 
 TIMELINE_R_COPY_BEGIN = 0
 TIMELINE_R_PUBLISH = 1
@@ -344,6 +346,581 @@ def prepared_source_ready_publish_kernel(
         fx.Int32(int(epoch)),
         fx.Stream(stream),
     )
+
+
+@functools.cache
+def compile_prepared_source_ready_or(ready_offset: int):
+    """Compile a one-thread system-scope ready-bit publication."""
+    ready_offset = int(ready_offset)
+
+    @flyc.kernel(
+        name=f"prepared_source_ready_or_o{ready_offset}_v1",
+        known_block_size=[1, 1, 1],
+    )
+    def kernel(workspace: fx.Tensor, source_bit: fx.Int32):
+        workspace_addr = fx.Int64(fx.ptrtoint(fx.get_iter(workspace)))
+        comm_ops.fence_system_release()
+        comm_ops.atomic_add_system(
+            workspace_addr + fx.Int64(ready_offset), source_bit
+        )
+
+    @flyc.jit
+    def launch(
+        workspace: fx.Tensor,
+        source_bit: fx.Int32,
+        stream: fx.Stream,
+    ):
+        kernel(workspace, source_bit).launch(
+            grid=(1, 1, 1), block=(1, 1, 1), stream=stream
+        )
+
+    return launch
+
+
+def prepared_source_ready_or_kernel(
+    workspace, *, ready_offset: int, source_bit: int, stream=None
+):
+    """Release-publish one unique source bit with a system-scope atomic RMW."""
+    if workspace.dtype != torch.uint8 or not workspace.is_contiguous():
+        raise ValueError("producer workspace must be contiguous uint8")
+    ready_offset = int(ready_offset)
+    source_bit = int(source_bit)
+    if ready_offset < 0 or ready_offset + 4 > workspace.numel():
+        raise ValueError("producer ready offset is outside workspace")
+    if source_bit <= 0 or source_bit & (source_bit - 1):
+        raise ValueError("source_bit must contain exactly one bit")
+    if stream is None:
+        stream = torch.cuda.current_stream(workspace.device)
+    launch = compile_prepared_source_ready_or(ready_offset)
+    _run_compiled(
+        launch,
+        workspace,
+        fx.Int32(source_bit),
+        fx.Stream(stream),
+    )
+
+
+@functools.cache
+def compile_prepared_peer_pull(
+    source_count: int,
+    bytes_per_source: int,
+    block_counts: tuple[int, ...],
+    chunks_per_source: int,
+    total_threads: int,
+    chunk_major_dst: bool = False,
+    cache_modifier: int = 0,
+):
+    """Compile a narrow peer-pull relay with one ready bit per source."""
+    source_count = int(source_count)
+    bytes_per_source = int(bytes_per_source)
+    block_counts = tuple(int(count) for count in block_counts)
+    chunks_per_source = int(chunks_per_source)
+    total_threads = int(total_threads)
+    cache_modifier = int(cache_modifier)
+    groups_per_source = bytes_per_source // 16
+    groups_per_chunk = groups_per_source // chunks_per_source
+    kernel_name = (
+        f"prepared_peer_pull_s{source_count}b{bytes_per_source}"
+        f"r{'x'.join(map(str, block_counts))}"
+        f"c{chunks_per_source}t{total_threads}"
+        f"{'cm' if chunk_major_dst else ''}nt{cache_modifier}_v4"
+    )
+
+    @flyc.kernel(
+        name=kernel_name,
+        known_block_size=[total_threads, 1, 1],
+    )
+    def kernel(
+        dst: fx.Tensor,
+        ready_mask: fx.Tensor,
+        source_done: fx.Tensor,
+        started: fx.Tensor,
+        peer_rank_data: fx.Int64,
+        local_rank: fx.Int32,
+    ):
+        block = fx.block_idx.x
+        source_slot = fx.Int32(0)
+        source_block = block
+        expected_blocks = fx.Int32(block_counts[0])
+        block_begin = 0
+        for slot, count in enumerate(block_counts):
+            in_source = (block >= fx.Int32(block_begin)) & (
+                block < fx.Int32(block_begin + count)
+            )
+            source_slot = in_source.select(fx.Int32(slot), source_slot)
+            source_block = in_source.select(
+                block - fx.Int32(block_begin), source_block
+            )
+            expected_blocks = in_source.select(
+                fx.Int32(count), expected_blocks
+            )
+            block_begin += count
+        source = (
+            local_rank + fx.Int32(1) + source_slot
+        ) % fx.Int32(source_count)
+        if fx.thread_idx.x == fx.Int32(0):
+            started_addr = fx.Int64(fx.ptrtoint(fx.get_iter(started)))
+            _atomic_add_i32_agent_acq_rel(started_addr, fx.Int32(1))
+
+        peer_ptrs_rsrc = _make_buffer_from_addr(
+            peer_rank_data,
+            fx.Int64,
+            num_records_bytes=source_count * 8,
+        )
+        peer_source_addr = fx.Int64(
+            _buffer_load(peer_ptrs_rsrc, source, fx.Int64)
+        )
+        src_rsrc = _make_buffer_from_addr(
+            peer_source_addr,
+            fx.Int32,
+            4,
+            num_records_bytes=bytes_per_source,
+        )
+        dst_rsrc = _make_buffer(
+            dst,
+            fx.Int32,
+            4,
+            num_records_bytes=source_count * bytes_per_source,
+        )
+        first = source_block * fx.Int32(total_threads) + fx.thread_idx.x
+        step = expected_blocks * fx.Int32(total_threads)
+        for chunk in range_constexpr(chunks_per_source):
+            chunk_group_base = fx.Int32(chunk * groups_per_chunk)
+            for chunk_group in range(first, groups_per_chunk, step):
+                local_group = chunk_group_base + chunk_group
+                value = _buffer_load(
+                    src_rsrc,
+                    local_group,
+                    fx.Int32,
+                    4,
+                    cache_modifier=cache_modifier,
+                )
+                if const_expr(chunk_major_dst):
+                    dst_group = (
+                        (fx.Int32(chunk * source_count) + source)
+                        * fx.Int32(groups_per_chunk)
+                        + chunk_group
+                    )
+                else:
+                    dst_group = (
+                        source * fx.Int32(groups_per_source) + local_group
+                    )
+                _buffer_store(
+                    dst_rsrc,
+                    dst_group,
+                    value,
+                    fx.Int32,
+                    4,
+                    cache_modifier=cache_modifier,
+                )
+
+            fx.rocdl.s_waitcnt(0)
+            fx.barrier()
+            if fx.thread_idx.x == fx.Int32(0):
+                dependency = (
+                    source * fx.Int32(chunks_per_source) + fx.Int32(chunk)
+                )
+                done_addr = (
+                    fx.Int64(fx.ptrtoint(fx.get_iter(source_done)))
+                    + fx.Int64(dependency) * fx.Int64(4)
+                )
+                completed = fx.Int32(
+                    _atomic_add_i32_agent_acq_rel(done_addr, fx.Int32(1))
+                )
+                if completed + fx.Int32(1) == expected_blocks:
+                    comm_ops.fence_system_release()
+                    ready_addr = fx.Int64(
+                        fx.ptrtoint(fx.get_iter(ready_mask))
+                    )
+                    comm_ops.atomic_add_system(
+                        ready_addr,
+                        fx.Int32(1) << dependency,
+                    )
+
+    @flyc.jit
+    def launch(
+        dst: fx.Tensor,
+        ready_mask: fx.Tensor,
+        source_done: fx.Tensor,
+        started: fx.Tensor,
+        peer_rank_data: fx.Int64,
+        local_rank: fx.Int32,
+        stream: fx.Stream,
+    ):
+        kernel(
+            dst,
+            ready_mask,
+            source_done,
+            started,
+            peer_rank_data,
+            local_rank,
+        ).launch(
+            grid=(sum(block_counts), 1, 1),
+            block=(total_threads, 1, 1),
+            stream=stream,
+        )
+
+    return launch
+
+
+def prepared_peer_pull_kernel(
+    dst,
+    ready_mask,
+    source_done,
+    started,
+    *,
+    peer_rank_data: int,
+    local_rank: int,
+    source_count: int,
+    bytes_per_source: int,
+    blocks_per_source: int = 1,
+    block_counts: tuple[int, ...] | None = None,
+    chunks_per_source: int = 1,
+    chunk_major_dst: bool = False,
+    cache_modifier: int = 0,
+    total_threads: int = 256,
+    stream=None,
+):
+    """Pull every remote peer payload and publish its source-ready bit."""
+    source_count = int(source_count)
+    bytes_per_source = int(bytes_per_source)
+    blocks_per_source = int(blocks_per_source)
+    if block_counts is None:
+        block_counts = (blocks_per_source,) * (source_count - 1)
+    else:
+        block_counts = tuple(int(count) for count in block_counts)
+    chunks_per_source = int(chunks_per_source)
+    total_threads = int(total_threads)
+    local_rank = int(local_rank)
+    peer_rank_data = int(peer_rank_data)
+    if (
+        blocks_per_source <= 0
+        or chunks_per_source <= 0
+        or total_threads <= 0
+        or len(block_counts) != source_count - 1
+        or any(count <= 0 for count in block_counts)
+    ):
+        raise ValueError("peer-pull launch geometry must be positive")
+    if dst.dtype != torch.uint8 or not dst.is_contiguous():
+        raise ValueError("peer-pull destination must be contiguous uint8")
+    if ready_mask.dtype != torch.int32 or ready_mask.numel() < 1:
+        raise ValueError("peer-pull ready mask must contain one int32 word")
+    if (
+        source_done.dtype != torch.int32
+        or source_done.numel() < source_count * chunks_per_source
+    ):
+        raise ValueError(
+            "peer-pull source_done must contain one word per source/chunk"
+        )
+    if not ready_mask.is_contiguous() or not source_done.is_contiguous():
+        raise ValueError("peer-pull state tensors must be contiguous")
+    if started.dtype != torch.int32 or started.numel() < 1:
+        raise ValueError("peer-pull started counter must contain one int32 word")
+    if not started.is_contiguous():
+        raise ValueError("peer-pull started counter must be contiguous")
+    if (
+        dst.device != ready_mask.device
+        or dst.device != source_done.device
+        or dst.device != started.device
+    ):
+        raise ValueError("peer-pull buffers must share one device")
+    if source_count <= 1 or source_count * chunks_per_source > 32:
+        raise ValueError("peer-pull dependencies must fit in one int32 mask")
+    if not 0 <= local_rank < source_count:
+        raise ValueError("peer-pull local_rank is outside source_count")
+    if bytes_per_source <= 0 or bytes_per_source % 16:
+        raise ValueError("peer-pull bytes_per_source must be 16-byte aligned")
+    if bytes_per_source % chunks_per_source:
+        raise ValueError("peer-pull bytes must divide evenly into chunks")
+    if dst.numel() < source_count * bytes_per_source:
+        raise ValueError("peer-pull destination is smaller than all sources")
+    if peer_rank_data <= 0:
+        raise ValueError("peer-pull RankData address must be valid")
+    if stream is None:
+        stream = torch.cuda.current_stream(dst.device)
+    launch = compile_prepared_peer_pull(
+        source_count,
+        bytes_per_source,
+        block_counts,
+        chunks_per_source,
+        total_threads,
+        bool(chunk_major_dst),
+        int(cache_modifier),
+    )
+    _run_compiled(
+        launch,
+        dst,
+        ready_mask,
+        source_done,
+        started,
+        fx.Int64(peer_rank_data),
+        fx.Int32(local_rank),
+        fx.Stream(stream),
+    )
+
+
+@functools.cache
+def compile_prepared_chunk_allgather(
+    source_count: int,
+    bytes_per_source: int,
+    chunks_per_source: int,
+    block_count: int,
+    total_threads: int,
+    cache_modifier: int,
+):
+    """Compile one fixed-grid, chunk-publishing prepared all-gather."""
+    source_count = int(source_count)
+    bytes_per_source = int(bytes_per_source)
+    chunks_per_source = int(chunks_per_source)
+    block_count = int(block_count)
+    total_threads = int(total_threads)
+    cache_modifier = int(cache_modifier)
+    threads_per_source = total_threads // source_count
+    groups_per_source = bytes_per_source // 16
+    groups_per_chunk = groups_per_source // chunks_per_source
+    @flyc.kernel(
+        name=(
+            f"prepared_chunk_ag_s{source_count}b{bytes_per_source}"
+            f"c{chunks_per_source}g{block_count}t{total_threads}"
+            f"nt{cache_modifier}_v2"
+        ),
+        known_block_size=[total_threads, 1, 1],
+    )
+    def kernel(
+        dst: fx.Tensor,
+        ready_mask: fx.Tensor,
+        chunk_done: fx.Tensor,
+        peer_rank_data: fx.Int64,
+        local_rank: fx.Int32,
+    ):
+        block = fx.block_idx.x
+        source = fx.thread_idx.x // fx.Int32(threads_per_source)
+        lane = fx.thread_idx.x % fx.Int32(threads_per_source)
+        peer_ptrs_rsrc = _make_buffer_from_addr(
+            peer_rank_data,
+            fx.Int64,
+            num_records_bytes=source_count * 8,
+        )
+        peer_source_addr = fx.Int64(
+            _buffer_load(peer_ptrs_rsrc, source, fx.Int64)
+        )
+        src_rsrc = _make_buffer_from_addr(
+            peer_source_addr,
+            fx.Int32,
+            4,
+            num_records_bytes=bytes_per_source,
+        )
+        dst_rsrc = _make_buffer(
+            dst,
+            fx.Int32,
+            4,
+            num_records_bytes=source_count * bytes_per_source,
+        )
+        first = block * fx.Int32(threads_per_source) + lane
+        step = fx.Int32(block_count * threads_per_source)
+        for chunk in range_constexpr(chunks_per_source):
+            chunk_group_base = fx.Int32(chunk * groups_per_chunk)
+            if source != local_rank:
+                for chunk_group in range(first, groups_per_chunk, step):
+                    value = _buffer_load(
+                        src_rsrc,
+                        chunk_group_base + chunk_group,
+                        fx.Int32,
+                        4,
+                        cache_modifier=cache_modifier,
+                    )
+                    dst_group = (
+                        (fx.Int32(chunk * source_count) + source)
+                        * fx.Int32(groups_per_chunk)
+                        + chunk_group
+                    )
+                    _buffer_store(
+                        dst_rsrc,
+                        dst_group,
+                        value,
+                        fx.Int32,
+                        4,
+                        cache_modifier=cache_modifier,
+                    )
+            fx.rocdl.s_waitcnt(0)
+            fx.barrier()
+            if fx.thread_idx.x == fx.Int32(0):
+                done_addr = (
+                    fx.Int64(fx.ptrtoint(fx.get_iter(chunk_done)))
+                    + fx.Int64(chunk) * fx.Int64(4)
+                )
+                completed = fx.Int32(
+                    _atomic_add_i32_agent_acq_rel(done_addr, fx.Int32(1))
+                )
+                if completed + fx.Int32(1) == fx.Int32(block_count):
+                    comm_ops.fence_system_release()
+                    ready_addr = fx.Int64(
+                        fx.ptrtoint(fx.get_iter(ready_mask))
+                    )
+                    comm_ops.atomic_add_system(
+                        ready_addr, fx.Int32(1 << chunk)
+                    )
+
+    @flyc.jit
+    def launch(
+        dst: fx.Tensor,
+        ready_mask: fx.Tensor,
+        chunk_done: fx.Tensor,
+        peer_rank_data: fx.Int64,
+        local_rank: fx.Int32,
+        stream: fx.Stream,
+    ):
+        kernel(dst, ready_mask, chunk_done, peer_rank_data, local_rank).launch(
+            grid=(block_count, 1, 1),
+            block=(total_threads, 1, 1),
+            stream=stream,
+        )
+
+    return launch
+
+
+def prepared_chunk_allgather_kernel(
+    dst,
+    ready_mask,
+    chunk_done,
+    *,
+    peer_rank_data: int,
+    local_rank: int,
+    source_count: int,
+    bytes_per_source: int,
+    chunks_per_source: int,
+    block_count: int = 80,
+    total_threads: int = 512,
+    cache_modifier: int = 0,
+    stream=None,
+):
+    """Gather all prepared peers and publish one ready bit per K chunk."""
+    source_count = int(source_count)
+    bytes_per_source = int(bytes_per_source)
+    chunks_per_source = int(chunks_per_source)
+    block_count = int(block_count)
+    total_threads = int(total_threads)
+    if (
+        source_count <= 1
+        or chunks_per_source <= 0
+        or chunks_per_source > 32
+        or block_count <= 0
+        or total_threads <= 0
+        or total_threads % source_count
+        or bytes_per_source <= 0
+        or bytes_per_source % (16 * chunks_per_source)
+    ):
+        raise ValueError("chunk all-gather geometry is invalid")
+    if dst.dtype != torch.uint8 or not dst.is_contiguous():
+        raise ValueError("chunk all-gather destination must be contiguous uint8")
+    if ready_mask.dtype != torch.int32 or ready_mask.numel() < 1:
+        raise ValueError("chunk all-gather ready mask must be one int32 word")
+    if chunk_done.dtype != torch.int32 or chunk_done.numel() < chunks_per_source:
+        raise ValueError("chunk all-gather needs one completion word per chunk")
+    if dst.numel() < source_count * bytes_per_source:
+        raise ValueError("chunk all-gather destination is too small")
+    if int(peer_rank_data) <= 0:
+        raise ValueError("chunk all-gather RankData address must be valid")
+    if not 0 <= int(local_rank) < source_count:
+        raise ValueError("chunk all-gather local rank is invalid")
+    if stream is None:
+        stream = torch.cuda.current_stream(dst.device)
+    launch = compile_prepared_chunk_allgather(
+        source_count,
+        bytes_per_source,
+        chunks_per_source,
+        block_count,
+        total_threads,
+        int(cache_modifier),
+    )
+    _run_compiled(
+        launch,
+        dst,
+        ready_mask,
+        chunk_done,
+        fx.Int64(int(peer_rank_data)),
+        fx.Int32(int(local_rank)),
+        fx.Stream(stream),
+    )
+
+
+@functools.cache
+def compile_prepared_peer_pull_started_wait(expected: int):
+    """Compile a one-thread launch handshake for the peer-pull grid."""
+    expected = int(expected)
+
+    @flyc.kernel(
+        name=f"prepared_peer_pull_started_wait_e{expected}_v1",
+        known_block_size=[1, 1, 1],
+    )
+    def kernel(started: fx.Tensor):
+        started_addr = fx.Int64(fx.ptrtoint(fx.get_iter(started)))
+        value = fx.Int32(_load_i32_agent_acquire(started_addr))
+        while value != fx.Int32(expected):
+            value = fx.Int32(_load_i32_agent_acquire(started_addr))
+
+    @flyc.jit
+    def launch(started: fx.Tensor, stream: fx.Stream):
+        kernel(started).launch(
+            grid=(1, 1, 1), block=(1, 1, 1), stream=stream
+        )
+
+    return launch
+
+
+def prepared_peer_pull_started_wait_kernel(
+    started, *, expected: int, stream=None
+):
+    """Wait until every relay workgroup has begun before launching GEMM."""
+    expected = int(expected)
+    if started.dtype != torch.int32 or started.numel() < 1:
+        raise ValueError("peer-pull started counter must contain one int32 word")
+    if not started.is_contiguous() or expected <= 0:
+        raise ValueError("peer-pull started wait arguments are invalid")
+    if stream is None:
+        stream = torch.cuda.current_stream(started.device)
+    launch = compile_prepared_peer_pull_started_wait(expected)
+    _run_compiled(launch, started, fx.Stream(stream))
+
+
+@functools.cache
+def compile_prepared_ready_mask_wait(expected_mask: int):
+    """Compile a one-thread system-acquire wait for a cumulative ready mask."""
+    expected_mask = int(expected_mask)
+
+    @flyc.kernel(
+        name=f"prepared_ready_mask_wait_m{expected_mask & 0xFFFFFFFF:x}_v3",
+        known_block_size=[1, 1, 1],
+    )
+    def kernel(ready_mask: fx.Tensor):
+        ready_addr = fx.Int64(fx.ptrtoint(fx.get_iter(ready_mask)))
+        value = fx.Int32(comm_ops.load_i32_system_acquire(ready_addr))
+        while (value & fx.Int32(expected_mask)) != fx.Int32(expected_mask):
+            fx.rocdl.s_sleep(fx.Int32(127))
+            value = fx.Int32(comm_ops.load_i32_system_acquire(ready_addr))
+
+    @flyc.jit
+    def launch(ready_mask: fx.Tensor, stream: fx.Stream):
+        kernel(ready_mask).launch(
+            grid=(1, 1, 1), block=(1, 1, 1), stream=stream
+        )
+
+    return launch
+
+
+def prepared_ready_mask_wait_kernel(
+    ready_mask, *, expected_mask: int, stream=None
+):
+    """Wait for a cumulative ready mask without occupying GEMM workgroups."""
+    expected_mask = int(expected_mask)
+    if ready_mask.dtype != torch.int32 or ready_mask.numel() < 1:
+        raise ValueError("ready mask wait requires one int32 word")
+    if not ready_mask.is_contiguous() or expected_mask == 0:
+        raise ValueError("ready mask wait arguments are invalid")
+    if stream is None:
+        stream = torch.cuda.current_stream(ready_mask.device)
+    launch = compile_prepared_ready_mask_wait(expected_mask)
+    _run_compiled(launch, ready_mask, fx.Stream(stream))
 
 
 @functools.cache
@@ -736,6 +1313,8 @@ def compile_prepared_gr_overlap(
     relay_metadata_offset: int = 0,
     relay_metadata_bytes_per_source: int = 0,
     relay_descriptor_tiles_per_source: int = 0,
+    dynamic_g_queue: bool = False,
+    donate_relay: bool = False,
 ):
     # fmt: on
     """Compile one binary containing persistent GEMM1 and relay-copy roles."""
@@ -765,6 +1344,12 @@ def compile_prepared_gr_overlap(
         or relay_descriptor_tiles_per_source <= 0
     ):
         raise ValueError("relay descriptor layout is invalid")
+    if donate_relay and not dynamic_g_queue:
+        raise ValueError("relay donation requires the dynamic GEMM queue")
+    if dynamic_g_queue and (wait_ready or record_timeline):
+        raise ValueError(
+            "the first dynamic-queue proof excludes ready waits and timelines"
+        )
 
     n_per_wave = tile_n // num_waves
     n_tiles = (2 * inter_dim) // tile_n
@@ -802,7 +1387,8 @@ def compile_prepared_gr_overlap(
         f"pcd{int(publish_consumer_done)}"
         f"rds{relay_descriptor_sources}rmo{relay_metadata_offset}"
         f"rmp{relay_metadata_bytes_per_source}rdt{relay_descriptor_tiles_per_source}"
-        f"_v22"
+        f"dq{int(dynamic_g_queue)}dr{int(donate_relay)}"
+        f"_v23"
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[total_threads, 1, 1])
@@ -997,6 +1583,53 @@ def compile_prepared_gr_overlap(
         relay_id = wg // relay_stride
         relay_slot = wg - relay_id * relay_stride
         is_relay = (relay_slot == fx.Int32(0)) & (relay_id < r_workers)
+
+        def run_dynamic_g_work():
+            if fx.thread_idx.x == fx.Int32(0):
+                state_add(STATE_ACTIVE_G, 1)
+                mark_overlap_if_active(STATE_ACTIVE_R)
+            fx.barrier()
+
+            total_work = (
+                num_valid // fx.Int32(sort_block_m)
+            ) * fx.Int32(n_tiles)
+            work_scratch = fx.recast_iter(fx.Int32, a_buf.ptr)
+            work_scratch_view = fx.make_view(
+                work_scratch, fx.make_layout(1, 1)
+            )
+            consumer_active = fx.Int32(1) == fx.Int32(1)
+            assigned = fx.Int32(0)
+            while consumer_active:
+                if fx.thread_idx.x == fx.Int32(0):
+                    work = fx.Int32(
+                        state_add(STATE_WORK_HEAD, 1)
+                    )
+                    fx.ptr_store(
+                        Vec.from_elements([work], fx.Int32), work_scratch
+                    )
+                fx.barrier()
+                work = Vec(work_scratch_view.load())[0]
+                if fx.thread_idx.x == fx.Int32(0):
+                    has_work = (work < total_work).select(
+                        fx.Int32(1), fx.Int32(0)
+                    )
+                    fx.ptr_store(
+                        Vec.from_elements([has_work], fx.Int32),
+                        work_scratch,
+                    )
+                fx.barrier()
+                has_work = Vec(work_scratch_view.load())[0]
+                if has_work != fx.Int32(0):
+                    run_tile(work)
+                    assigned = assigned + fx.Int32(1)
+                consumer_active = has_work != fx.Int32(0)
+
+            fx.barrier()
+            if fx.thread_idx.x == fx.Int32(0):
+                state_add(STATE_GEMM_TILES, assigned)
+                mark_overlap_if_active(STATE_ACTIVE_R)
+                state_add(STATE_COMPLETED_G, 1)
+                state_add(STATE_ACTIVE_G, -1)
 
         if is_relay:
             if fx.thread_idx.x == fx.Int32(0):
@@ -1290,6 +1923,8 @@ def compile_prepared_gr_overlap(
                 mark_overlap_if_active(STATE_ACTIVE_G)
                 state_add(STATE_COMPLETED_R, 1)
                 state_add(STATE_ACTIVE_R, -1)
+            if const_expr(donate_relay):
+                run_dynamic_g_work()
         else:
             relay_before = relay_id + fx.Int32(1)
             relay_before = (relay_before < r_workers).select(
@@ -1297,74 +1932,77 @@ def compile_prepared_gr_overlap(
             )
             g_worker = wg - relay_before
 
-            if fx.thread_idx.x == fx.Int32(0):
-                state_add(STATE_ACTIVE_G, 1)
-                mark_overlap_if_active(STATE_ACTIVE_R)
-            fx.barrier()
+            if const_expr(dynamic_g_queue):
+                run_dynamic_g_work()
+            else:
+                if fx.thread_idx.x == fx.Int32(0):
+                    state_add(STATE_ACTIVE_G, 1)
+                    mark_overlap_if_active(STATE_ACTIVE_R)
+                fx.barrier()
 
-            total_work = (
-                num_valid // fx.Int32(sort_block_m)
-            ) * fx.Int32(n_tiles)
-            tiles_per_source = (
-                num_valid // fx.Int32(sort_block_m * source_count)
-            )
-            for flat in range(g_worker, total_work, g_workers):
-                if const_expr(wait_ready):
-                    m_tile = flat // fx.Int32(n_tiles)
-                    source = m_tile // tiles_per_source
-                    previous_flat = flat - g_workers
-                    previous_m_tile = previous_flat // fx.Int32(n_tiles)
-                    previous_source = previous_m_tile // tiles_per_source
-                    source_changed = (flat == g_worker) | (
-                        source != previous_source
-                    )
-                    if source_changed:
-                        if enable_wait != fx.Int32(0):
-                            source_ready_addr = (
-                                ready_addr
-                                + fx.Int64(source) * fx.Int64(4)
-                            )
-                            ready_value = fx.Int32(0)
-                            if fx.thread_idx.x == fx.Int32(0):
-                                expected_epoch = load_epoch()
-                                ready_value = fx.Int32(
-                                    _load_i32_agent_acquire(
-                                        source_ready_addr
-                                    )
+                total_work = (
+                    num_valid // fx.Int32(sort_block_m)
+                ) * fx.Int32(n_tiles)
+                tiles_per_source = (
+                    num_valid // fx.Int32(sort_block_m * source_count)
+                )
+                for flat in range(g_worker, total_work, g_workers):
+                    if const_expr(wait_ready):
+                        m_tile = flat // fx.Int32(n_tiles)
+                        source = m_tile // tiles_per_source
+                        previous_flat = flat - g_workers
+                        previous_m_tile = previous_flat // fx.Int32(n_tiles)
+                        previous_source = previous_m_tile // tiles_per_source
+                        source_changed = (flat == g_worker) | (
+                            source != previous_source
+                        )
+                        if source_changed:
+                            if enable_wait != fx.Int32(0):
+                                source_ready_addr = (
+                                    ready_addr
+                                    + fx.Int64(source) * fx.Int64(4)
                                 )
-                                while ready_value != expected_epoch:
+                                ready_value = fx.Int32(0)
+                                if fx.thread_idx.x == fx.Int32(0):
+                                    expected_epoch = load_epoch()
                                     ready_value = fx.Int32(
                                         _load_i32_agent_acquire(
                                             source_ready_addr
                                         )
                                     )
-                            fx.barrier()
-                            if const_expr(record_timeline):
-                                if enable_timeline != fx.Int32(0):
-                                    if fx.thread_idx.x == fx.Int32(0):
-                                        record_event(
-                                            TIMELINE_G_BEGIN,
-                                            source,
+                                    while ready_value != expected_epoch:
+                                        ready_value = fx.Int32(
+                                            _load_i32_agent_acquire(
+                                                source_ready_addr
+                                            )
                                         )
-                run_tile(flat)
-                if const_expr(record_timeline):
-                    if enable_timeline != fx.Int32(0):
-                        if fx.thread_idx.x == fx.Int32(0):
-                            record_event(TIMELINE_G_END, source)
+                                fx.barrier()
+                                if const_expr(record_timeline):
+                                    if enable_timeline != fx.Int32(0):
+                                        if fx.thread_idx.x == fx.Int32(0):
+                                            record_event(
+                                                TIMELINE_G_BEGIN,
+                                                source,
+                                            )
+                    run_tile(flat)
+                    if const_expr(record_timeline):
+                        if enable_timeline != fx.Int32(0):
+                            if fx.thread_idx.x == fx.Int32(0):
+                                record_event(TIMELINE_G_END, source)
 
-            fx.barrier()
-            if fx.thread_idx.x == fx.Int32(0):
-                remaining = total_work - g_worker
-                assigned = (
-                    remaining + g_workers - fx.Int32(1)
-                ) // g_workers
-                assigned = (g_worker < total_work).select(
-                    assigned, fx.Int32(0)
-                )
-                state_add(STATE_GEMM_TILES, assigned)
-                mark_overlap_if_active(STATE_ACTIVE_R)
-                state_add(STATE_COMPLETED_G, 1)
-                state_add(STATE_ACTIVE_G, -1)
+                fx.barrier()
+                if fx.thread_idx.x == fx.Int32(0):
+                    remaining = total_work - g_worker
+                    assigned = (
+                        remaining + g_workers - fx.Int32(1)
+                    ) // g_workers
+                    assigned = (g_worker < total_work).select(
+                        assigned, fx.Int32(0)
+                    )
+                    state_add(STATE_GEMM_TILES, assigned)
+                    mark_overlap_if_active(STATE_ACTIVE_R)
+                    state_add(STATE_COMPLETED_G, 1)
+                    state_add(STATE_ACTIVE_G, -1)
 
     @flyc.jit
     def launch(
@@ -1480,6 +2118,8 @@ def prepared_gr_overlap_kernel(
     relay_metadata_offset: int = 0,
     relay_metadata_bytes_per_source: int = 0,
     relay_descriptor_tiles_per_source: int = 0,
+    dynamic_g_queue: bool = False,
+    donate_relay: bool = False,
     enable_wait: bool = True, enable_timeline: bool = True,
     enable_relay_descriptors: bool = True,
 ):
@@ -1556,10 +2196,16 @@ def prepared_gr_overlap_kernel(
         or relay_descriptor_tiles_per_source <= 0
     ):
         raise ValueError("relay descriptor layout is invalid")
+    if donate_relay and not dynamic_g_queue:
+        raise ValueError("relay donation requires dynamic_g_queue=True")
+    if dynamic_g_queue and (wait_ready or record_timeline):
+        raise ValueError(
+            "the first dynamic-queue proof excludes ready waits and timelines"
+        )
     required_source_done = int(source_count) * (
         r_workers if epoch_source_done else 1
     )
-    if r_workers > 1 and (
+    if sequential_sources and r_workers > 1 and (
         source_done is None
         or source_done.dtype != torch.int32
         or source_done.numel() < required_source_done
@@ -1641,6 +2287,8 @@ def prepared_gr_overlap_kernel(
         relay_metadata_offset=relay_metadata_offset,
         relay_metadata_bytes_per_source=relay_metadata_bytes_per_source,
         relay_descriptor_tiles_per_source=relay_descriptor_tiles_per_source,
+        dynamic_g_queue=bool(dynamic_g_queue),
+        donate_relay=bool(donate_relay),
     )
     _run_compiled(
         launch,
@@ -1697,6 +2345,7 @@ __all__ = [
     "STATE_GEMM_TILES",
     "STATE_OVERLAP_SEEN",
     "STATE_RELAY_PASSES",
+    "STATE_WORK_HEAD",
     "STATE_WORDS",
     "TIMELINE_EVENTS",
     "TIMELINE_G_BEGIN",
@@ -1704,8 +2353,12 @@ __all__ = [
     "TIMELINE_R_COPY_BEGIN",
     "TIMELINE_R_PUBLISH",
     "prepared_gr_overlap_kernel",
+    "prepared_peer_pull_kernel",
+    "prepared_peer_pull_started_wait_kernel",
+    "prepared_ready_mask_wait_kernel",
     "prepared_source_publish_kernel",
     "prepared_source_ready_publish_kernel",
+    "prepared_source_ready_or_kernel",
     "prepared_source_slot_acquire_kernel",
     "prepared_source_slot_route_descriptors_kernel",
     "prepared_source_slot_ready_publish_kernel",

@@ -59,6 +59,16 @@ def all_gather_reg(
 
 
 @compile_ops("module_custom_all_reduce", develop=True)
+def all_gather_reg_limited(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    dim: int,
+    block_limit: int,
+) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
 def all_gather_unreg(
     _fa: int,
     inp: torch.Tensor,

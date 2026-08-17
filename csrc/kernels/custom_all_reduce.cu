@@ -156,7 +156,8 @@ static void _reduce_scatter(fptr_t _fa, void* inp, void* out,
 
 static void _all_gather(fptr_t _fa, void* inp, void* out,
                         int64_t size, AiterDtype dtype,
-                        int64_t last_dim_size, int64_t gather_dim)
+                        int64_t last_dim_size, int64_t gather_dim,
+                        int block_limit = 80)
 {
     hipStream_t stream = aiter::getCurrentHIPStream();
     auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
@@ -166,14 +167,14 @@ static void _all_gather(fptr_t _fa, void* inp, void* out,
         fa->dispatchAllGather<opus::fp32_t>(stream,
                                      reinterpret_cast<opus::fp32_t*>(inp),
                                      reinterpret_cast<opus::fp32_t*>(out),
-                                     size, last_dim_size, gather_dim);
+                                     size, last_dim_size, gather_dim, block_limit);
         break;
     }
     case AITER_DTYPE_fp16: {
         fa->dispatchAllGather<opus::fp16_t>(stream,
                                     reinterpret_cast<opus::fp16_t*>(inp),
                                     reinterpret_cast<opus::fp16_t*>(out),
-                                    size, last_dim_size, gather_dim);
+                                    size, last_dim_size, gather_dim, block_limit);
         break;
     }
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
@@ -181,7 +182,7 @@ static void _all_gather(fptr_t _fa, void* inp, void* out,
         fa->dispatchAllGather<opus::bf16_t>(stream,
                                     reinterpret_cast<opus::bf16_t*>(inp),
                                     reinterpret_cast<opus::bf16_t*>(out),
-                                    size, last_dim_size, gather_dim);
+                                    size, last_dim_size, gather_dim, block_limit);
         break;
     }
 #endif
@@ -504,6 +505,20 @@ void all_gather_reg(fptr_t _fa,
     int64_t last_dim_size = inp.size(-1);
     _all_gather(_fa, inp.data_ptr(), out.data_ptr(), inp.numel(), inp.dtype(),
                 last_dim_size, dim);
+}
+
+void all_gather_reg_limited(fptr_t _fa,
+                            const aiter_tensor_t& inp,
+                            const aiter_tensor_t& out,
+                            int64_t dim,
+                            int64_t block_limit)
+{
+    if(block_limit <= 0 || block_limit > aiter::kSignalMaxBlocks)
+        throw std::runtime_error("all-gather block limit must be in [1, 128]");
+    HipDeviceGuard device_guard(inp.device_id);
+    int64_t last_dim_size = inp.size(-1);
+    _all_gather(_fa, inp.data_ptr(), out.data_ptr(), inp.numel(), inp.dtype(),
+                last_dim_size, dim, static_cast<int>(block_limit));
 }
 
 void all_gather_unreg(fptr_t _fa,

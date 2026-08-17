@@ -47,6 +47,7 @@ from flydsl.expr.typing import T
 from flydsl.utils.smem_allocator import SmemAllocator, SmemPtr
 
 from aiter.ops.flydsl.kernels import buffer_ops, vector
+from aiter.ops.flydsl.kernels import communication_ops_utils as comm_ops
 from aiter.ops.flydsl.kernels.kernels_common import default_f8_type
 from aiter.ops.flydsl.moe_common import GateMode
 
@@ -155,6 +156,19 @@ def compile_mixed_moe_gemm1_common(
     k_wave: int = 1,
     shared_expert_id: int | None = None,
     v2_output_layout: bool = False,
+    source_ready_wait: bool = False,
+    source_ready_chunk_major_a: bool = False,
+    source_ready_source_count: int = 1,
+    source_ready_chunks_per_source: int = 1,
+    source_ready_k_batch_wait: bool = False,
+    source_ready_k_major_a: bool = False,
+    source_ready_k_chunks: int = 0,
+    source_ready_k_sources: int = 1,
+    source_ready_queue_workers: int = 0,
+    source_ready_queue_rounds: int = 0,
+    source_ready_queue_eligible: bool = False,
+    source_ready_queue_stage_counts: tuple[int, ...] = (),
+    source_ready_queue_stage_masks: tuple[int, ...] = (),
 ):
     """Compile stage1 kernel: act(X @ W_gate.T, X @ W_up.T) -> [tokens*topk, inter_dim]."""
     heterogeneous_b = shared_expert_id is not None
@@ -175,6 +189,42 @@ def compile_mixed_moe_gemm1_common(
         raise ValueError(f"situ_beta must be > 0, got {situ_beta!r}")
     if situ_linear_beta <= 0.0:
         raise ValueError(f"situ_linear_beta must be > 0, got {situ_linear_beta!r}")
+    if source_ready_chunk_major_a and (
+        not source_ready_wait
+        or source_ready_source_count <= 1
+        or source_ready_chunks_per_source <= 1
+    ):
+        raise ValueError("chunk-major A mapping requires multi-source chunk waits")
+    if (source_ready_queue_workers or source_ready_queue_rounds) and (
+        not source_ready_wait
+        or source_ready_queue_workers <= 0
+        or source_ready_queue_rounds <= 0
+        or persist_m != 1
+        or xcd_swizzle
+        or k_batch != 1
+    ):
+        raise ValueError(
+            "ready queue requires source waits, positive workers/rounds, "
+            "persist_m=1, xcd_swizzle=0, and k_batch=1"
+        )
+    if source_ready_queue_eligible and (
+        not source_ready_queue_workers
+        or len(source_ready_queue_stage_counts) < 2
+        or len(source_ready_queue_stage_masks)
+        != len(source_ready_queue_stage_counts)
+        or any(count <= 0 for count in source_ready_queue_stage_counts)
+        or any(mask == 0 for mask in source_ready_queue_stage_masks)
+        or source_ready_queue_rounds
+        != sum(
+            (count + source_ready_queue_workers - 1)
+            // source_ready_queue_workers
+            for count in source_ready_queue_stage_counts
+        )
+    ):
+        raise ValueError(
+            "ready-eligible queue requires at least two positive stage counts "
+            "and their exact finite round count"
+        )
 
     is_f8_a = a_dtype == "fp8"
     is_f4_a = a_dtype == "fp4"
@@ -234,6 +284,24 @@ def compile_mixed_moe_gemm1_common(
     gate_only = gate_mode is GateMode.GATE_ONLY
 
     is_splitk = k_batch > 1
+    if (source_ready_k_batch_wait or source_ready_k_major_a) and not source_ready_wait:
+        raise ValueError("K-ready mapping requires source waits")
+    if source_ready_k_batch_wait and not is_splitk and source_ready_k_chunks <= 0:
+        raise ValueError("K-batch ready mapping requires split-K")
+    if source_ready_k_chunks:
+        if (
+            source_ready_k_sources <= 0
+            or source_ready_k_sources * source_ready_k_chunks > 32
+        ):
+            raise ValueError("K-ready source/chunk bits must fit in int32")
+        if model_dim % source_ready_k_chunks:
+            raise ValueError("K-ready chunks must divide model_dim")
+        if (model_dim // source_ready_k_chunks) % tile_k:
+            raise ValueError("each K-ready chunk must contain whole tile-K tiles")
+        if is_splitk and (model_dim // k_batch) % (
+            model_dim // source_ready_k_chunks
+        ):
+            raise ValueError("split-K batches must align to K-ready chunks")
     if mock_gate_only and not is_splitk:
         raise ValueError("mock_gate_only requires k_batch > 1 (split-K)")
     if is_splitk:
@@ -249,6 +317,11 @@ def compile_mixed_moe_gemm1_common(
     else:
         k_per_batch = model_dim
     k_dim = k_per_batch
+    k_ready_dim = (
+        model_dim // source_ready_k_chunks
+        if source_ready_k_chunks
+        else k_dim
+    )
 
     if k_wave > 1:
         if k_dim % k_wave != 0:
@@ -301,10 +374,38 @@ def compile_mixed_moe_gemm1_common(
 
         act_tag += f"_sb{_beta_tag(situ_beta)}_slb{_beta_tag(situ_linear_beta)}"
     heterogeneous_tag = f"_shared_fp8_e{shared_expert_id}" if heterogeneous_b else ""
-    kernel_version = 33 if heterogeneous_b else 32
+    chunk_major_tag = (
+        f"_cm{source_ready_source_count}x{source_ready_chunks_per_source}"
+        if source_ready_chunk_major_a
+        else ""
+    )
+    k_ready_tag = f"_kr{k_batch}" if source_ready_k_batch_wait else ""
+    k_major_tag = f"_km{k_batch}" if source_ready_k_major_a else ""
+    k_chunk_tag = (
+        f"_kc{source_ready_k_sources}x{source_ready_k_chunks}"
+        if source_ready_k_chunks
+        else ""
+    )
+    ready_queue_tag = (
+        f"_dq{source_ready_queue_workers}x{source_ready_queue_rounds}"
+        if source_ready_queue_workers
+        else ""
+    )
+    eligible_queue_tag = (
+        "_eq"
+        + "x".join(str(count) for count in source_ready_queue_stage_counts)
+        + "m"
+        + "x".join(
+            f"{mask & 0xFFFFFFFF:x}"
+            for mask in source_ready_queue_stage_masks
+        )
+        if source_ready_queue_eligible
+        else ""
+    )
+    kernel_version = 46
     module_name = (
         f"mfma_moe1_silu_mul_a{a_dtype}_w{b_dtype}_{out_s}"
-        f"_t{tile_m}x{tile_n}x{tile_k}_pm{persist_m}{fp4q_tag}{fp8q_tag}{sort_tag}{async_tag}{sk_tag}{kw_tag}{go_tag}{gui_tag}{as1_tag}{xcd_tag}{act_tag}{v2out_tag}{heterogeneous_tag}_v{kernel_version}"
+        f"_t{tile_m}x{tile_n}x{tile_k}_pm{persist_m}{fp4q_tag}{fp8q_tag}{sort_tag}{async_tag}{sk_tag}{kw_tag}{go_tag}{gui_tag}{as1_tag}{xcd_tag}{act_tag}{v2out_tag}{chunk_major_tag}{k_ready_tag}{k_major_tag}{k_chunk_tag}{ready_queue_tag}{eligible_queue_tag}{heterogeneous_tag}_v{kernel_version}"
     ).replace("-", "_")
 
     cshuffle_elem_bytes = 4 if need_quant else (4 if out_is_f32 else 2)
@@ -473,6 +574,10 @@ def compile_mixed_moe_gemm1_common(
             i32_n_in: fx.Int32,
             i32_k_in: fx.Int32,
             i32_size_expert_ids_in: fx.Int32,
+            arg_source_ready: fx.Pointer,
+            arg_tile_source_masks: fx.Pointer,
+            arg_tile_schedule: fx.Pointer,
+            arg_source_work_queue: fx.Pointer,
             f32_swiglu_limit: fx.Float32,
         ):
 
@@ -695,6 +800,24 @@ def compile_mixed_moe_gemm1_common(
             eid_nbytes_idx = size_expert_ids_in * arith.constant(4, index=True)
             eid_nbytes_i32 = arith.index_cast(T.i32, eid_nbytes_idx)
             expert_rsrc = ptr_buffer_resource(arg_expert_ids, eid_nbytes_i32)
+            tile_source_mask_rsrc = None
+            tile_schedule_rsrc = None
+            source_work_queue_base = None
+            source_ready_base = None
+            if const_expr(source_ready_wait):
+                tile_source_mask_rsrc = ptr_buffer_resource(
+                    arg_tile_source_masks, eid_nbytes_i32
+                )
+                tile_schedule_rsrc = ptr_buffer_resource(
+                    arg_tile_schedule, eid_nbytes_i32
+                )
+                if const_expr(source_ready_queue_workers > 0):
+                    source_work_queue_base = arith.index_cast(
+                        T.i64, fx.ptrtoint(arg_source_work_queue)
+                    )
+                source_ready_base = arith.index_cast(
+                    T.i64, fx.ptrtoint(arg_source_ready)
+                )
             bias_rsrc = (
                 ptr_buffer_resource(arg_bias, bias_nbytes) if enable_bias else None
             )
@@ -725,16 +848,201 @@ def compile_mixed_moe_gemm1_common(
             PERSIST_M = persist_m
             c0_p = arith.constant(0, index=True)
             c1_p = arith.constant(1, index=True)
-            c_pm = arith.constant(PERSIST_M, index=True)
+            loop_rounds = (
+                source_ready_queue_rounds
+                if source_ready_queue_workers
+                else PERSIST_M
+            )
+            c_pm = arith.constant(loop_rounds, index=True)
             for_persist = scf.ForOp(c0_p, c_pm, c1_p)
             for_ip = ir.InsertionPoint(for_persist.body)
             for_ip.__enter__()
             mi_p = for_persist.induction_variable
             bx = bx_persist * c_pm + mi_p
+            work_valid = None
+            if const_expr(source_ready_queue_workers > 0):
+                is_leader = arith.cmpi(
+                    CmpIPredicate.eq, tx, arith.constant(0, index=True)
+                )
+                leader_if = scf.IfOp(is_leader)
+                with ir.InsertionPoint(leader_if.then_block):
+                    by_i32 = arith.index_cast(T.i32, by)
+                    if const_expr(source_ready_queue_eligible):
+                        mi_i32 = arith.index_cast(T.i32, mi_p)
+                        stage_idx = arith.constant(0, type=T.i32)
+                        stage_work_base = arith.constant(0, type=T.i32)
+                        stage_work_count = arith.constant(
+                            source_ready_queue_stage_counts[0], type=T.i32
+                        )
+                        stage_ready_mask = arith.constant(
+                            source_ready_queue_stage_masks[0], type=T.i32
+                        )
+                        stage_round_base = arith.constant(0, type=T.i32)
+                        cumulative_work = source_ready_queue_stage_counts[0]
+                        cumulative_rounds = (
+                            source_ready_queue_stage_counts[0]
+                            + source_ready_queue_workers
+                            - 1
+                        ) // source_ready_queue_workers
+                        for stage in range_constexpr(
+                            1, len(source_ready_queue_stage_counts)
+                        ):
+                            in_or_after_stage = arith.cmpi(
+                                CmpIPredicate.uge,
+                                mi_i32,
+                                arith.constant(cumulative_rounds, type=T.i32),
+                            )
+                            stage_idx = arith.select(
+                                in_or_after_stage,
+                                arith.constant(stage, type=T.i32),
+                                stage_idx,
+                            )
+                            stage_work_base = arith.select(
+                                in_or_after_stage,
+                                arith.constant(cumulative_work, type=T.i32),
+                                stage_work_base,
+                            )
+                            stage_work_count = arith.select(
+                                in_or_after_stage,
+                                arith.constant(
+                                    source_ready_queue_stage_counts[stage],
+                                    type=T.i32,
+                                ),
+                                stage_work_count,
+                            )
+                            stage_ready_mask = arith.select(
+                                in_or_after_stage,
+                                arith.constant(
+                                    source_ready_queue_stage_masks[stage],
+                                    type=T.i32,
+                                ),
+                                stage_ready_mask,
+                            )
+                            stage_round_base = arith.select(
+                                in_or_after_stage,
+                                arith.constant(cumulative_rounds, type=T.i32),
+                                stage_round_base,
+                            )
+                            cumulative_work += source_ready_queue_stage_counts[
+                                stage
+                            ]
+                            cumulative_rounds += (
+                                source_ready_queue_stage_counts[stage]
+                                + source_ready_queue_workers
+                                - 1
+                            ) // source_ready_queue_workers
+
+                        first_stage_round = arith.cmpi(
+                            CmpIPredicate.eq, mi_i32, stage_round_base
+                        )
+                        gate_if = scf.IfOp(first_stage_round)
+                        with ir.InsertionPoint(gate_if.then_block):
+                            initial_ready = comm_ops.load_i32_system_acquire(
+                                source_ready_base
+                            )
+                            gate_loop = scf.WhileOp(
+                                [T.i32], [initial_ready]
+                            )
+                            gate_before = ir.Block.create_at_start(
+                                gate_loop.before, [T.i32]
+                            )
+                            gate_after = ir.Block.create_at_start(
+                                gate_loop.after, [T.i32]
+                            )
+                            with ir.InsertionPoint(gate_before):
+                                current_ready = gate_before.arguments[0]
+                                visible_sources = arith.andi(
+                                    current_ready,
+                                    arith.unwrap(stage_ready_mask),
+                                )
+                                need_wait = arith.cmpi(
+                                    CmpIPredicate.ne,
+                                    visible_sources,
+                                    arith.unwrap(stage_ready_mask),
+                                )
+                                scf.ConditionOp(need_wait, [current_ready])
+                            with ir.InsertionPoint(gate_after):
+                                for _ in range_constexpr(8):
+                                    fx.rocdl.s_sleep(fx.Int32(127))
+                                current_ready = (
+                                    comm_ops.load_i32_system_acquire(
+                                        source_ready_base
+                                    )
+                                )
+                                scf.YieldOp([current_ready])
+                            scf.YieldOp([])
+
+                        head_index = arith.addi(
+                            arith.muli(
+                                by_i32,
+                                arith.constant(
+                                    len(source_ready_queue_stage_counts),
+                                    type=T.i32,
+                                ),
+                            ),
+                            stage_idx,
+                        )
+                        head_addr = arith.addi(
+                            source_work_queue_base,
+                            arith.muli(
+                                arith.extui(T.i64, arith.unwrap(head_index)),
+                                arith.constant(4, type=T.i64),
+                            )
+                        )
+                        stage_position = comm_ops.atomic_add_agent(
+                            head_addr, arith.constant(1, type=T.i32)
+                        )
+                        stage_position_valid = arith.cmpi(
+                            CmpIPredicate.ult,
+                            stage_position,
+                            stage_work_count,
+                        )
+                        position = arith.select(
+                            stage_position_valid,
+                            arith.addi(stage_work_base, stage_position),
+                            arith.unwrap(i32_size_expert_ids_in),
+                        )
+                    else:
+                        head_addr = arith.addi(
+                            source_work_queue_base,
+                            arith.muli(
+                                arith.extui(T.i64, arith.unwrap(by_i32)),
+                                arith.constant(4, type=T.i64),
+                            ),
+                        )
+                        position = comm_ops.atomic_add_agent(
+                            head_addr, arith.constant(1, type=T.i32)
+                        )
+                    memref.store(
+                        position,
+                        lds_tid,
+                        [arith.constant(0, index=True)],
+                    )
+                    scf.YieldOp([])
+                gpu.barrier()
+                position = memref.load(
+                    lds_tid, [arith.constant(0, index=True)]
+                )
+                work_valid = arith.cmpi(
+                    CmpIPredicate.ult,
+                    position,
+                    arith.unwrap(i32_size_expert_ids_in),
+                )
+                safe_position = arith.select(
+                    work_valid, position, arith.constant(0, type=T.i32)
+                )
+                bx = arith.index_cast(ir.IndexType.get(), safe_position)
+            if const_expr(source_ready_wait):
+                scheduled_bx = buffer_ops.buffer_load(
+                    tile_schedule_rsrc, bx, vec_width=1, dtype=T.i32
+                )
+                bx = arith.index_cast(ir.IndexType.get(), scheduled_bx)
             bx_m = bx * arith.constant(sort_block_m, index=True)
 
             bx_m_i32 = arith.index_cast(T.i32, bx_m)
             blk_valid = arith.cmpi(CmpIPredicate.ult, bx_m_i32, num_valid_i32)
+            if const_expr(source_ready_queue_workers > 0):
+                blk_valid = arith.andi(blk_valid, work_valid)
             expert_i32 = buffer_ops.buffer_load(
                 expert_rsrc, bx, vec_width=1, dtype=T.i32
             )
@@ -748,6 +1056,92 @@ def compile_mixed_moe_gemm1_common(
                     expert_i32,
                     arith.constant(shared_expert_id, type=T.i32),
                 )
+
+            def wait_for_source_mask(source_mask):
+                if const_expr(source_ready_wait):
+                    is_leader = arith.cmpi(
+                        CmpIPredicate.eq,
+                        tx,
+                        arith.constant(0, index=True),
+                    )
+                    leader_if = scf.IfOp(is_leader)
+                    with ir.InsertionPoint(leader_if.then_block):
+                        initial_ready = comm_ops.load_i32_system_acquire(
+                            source_ready_base
+                        )
+                        wait_loop = scf.WhileOp([T.i32], [initial_ready])
+                        before = ir.Block.create_at_start(
+                            wait_loop.before, [T.i32]
+                        )
+                        after = ir.Block.create_at_start(
+                            wait_loop.after, [T.i32]
+                        )
+                        with ir.InsertionPoint(before):
+                            current = before.arguments[0]
+                            visible_sources = arith.andi(
+                                current, arith.unwrap(source_mask)
+                            )
+                            need_wait = arith.CmpIOp(
+                                CmpIPredicate.ne,
+                                arith.unwrap(visible_sources),
+                                arith.unwrap(source_mask),
+                            ).result
+                            scf.ConditionOp(need_wait, [current])
+                        with ir.InsertionPoint(after):
+                            for _ in range_constexpr(8):
+                                fx.rocdl.s_sleep(fx.Int32(127))
+                            current = comm_ops.load_i32_system_acquire(
+                                source_ready_base
+                            )
+                            scf.YieldOp([current])
+                        scf.YieldOp([])
+                    gpu.barrier()
+
+            def k_chunk_mask(k_offset_py: int):
+                absolute_k = k_base_idx + arith.constant(k_offset_py, index=True)
+                chunk_idx = absolute_k // arith.constant(k_ready_dim, index=True)
+                chunk_i32 = arith.index_cast(T.i32, chunk_idx)
+                source_mask = arith.constant(0, type=T.i32)
+                for source in range_constexpr(source_ready_k_sources):
+                    dependency = chunk_i32 + arith.constant(
+                        source * source_ready_k_chunks, type=T.i32
+                    )
+                    source_mask = arith.ori(
+                        arith.unwrap(source_mask),
+                        arith.unwrap(
+                            arith.shli(
+                                arith.constant(1, type=T.i32), dependency
+                            )
+                        ),
+                    )
+                return source_mask
+
+            def wait_for_k_offset(k_offset_py: int):
+                if const_expr(
+                    source_ready_k_chunks > 0
+                    and k_offset_py % k_ready_dim == 0
+                ):
+                    wait_for_source_mask(k_chunk_mask(k_offset_py))
+
+            def wait_for_tile_sources():
+                if const_expr(source_ready_k_chunks > 0):
+                    wait_for_k_offset(0)
+                elif const_expr(
+                    source_ready_wait and not source_ready_queue_eligible
+                ):
+                    if const_expr(source_ready_k_batch_wait):
+                        batch_i32 = arith.index_cast(T.i32, bz)
+                        source_mask = arith.shli(
+                            arith.constant(1, type=T.i32), batch_i32
+                        )
+                    else:
+                        source_mask = buffer_ops.buffer_load(
+                            tile_source_mask_rsrc,
+                            bx,
+                            vec_width=1,
+                            dtype=T.i32,
+                        )
+                    wait_for_source_mask(source_mask)
 
             def moe_gemm1_body(shared_b: bool = False):
                 body_k_base_idx = k_base_idx
@@ -868,15 +1262,62 @@ def compile_mixed_moe_gemm1_common(
                     s_valid = arith.cmpi(CmpIPredicate.ult, s_i32, topk_i32)
                     ts_valid = arith.andi(t_valid, s_valid)
                     t_safe = arith.select(ts_valid, t_i32, arith.constant(0))
+                    if const_expr(source_ready_chunk_major_a):
+                        c_sources = arith.constant(
+                            source_ready_source_count, type=T.i32
+                        )
+                        c_chunks = arith.constant(
+                            source_ready_chunks_per_source, type=T.i32
+                        )
+                        tokens_per_source = arith.divui(
+                            arith.unwrap(tokens_i32), arith.unwrap(c_sources)
+                        )
+                        tokens_per_chunk = arith.divui(
+                            tokens_per_source, arith.unwrap(c_chunks)
+                        )
+                        source = arith.divui(
+                            arith.unwrap(t_safe), tokens_per_source
+                        )
+                        local = arith.remui(
+                            arith.unwrap(t_safe), tokens_per_source
+                        )
+                        chunk = arith.divui(local, tokens_per_chunk)
+                        chunk_offset = arith.remui(local, tokens_per_chunk)
+                        chunk_source = arith.addi(
+                            arith.muli(chunk, arith.unwrap(c_sources)), source
+                        )
+                        t_safe = arith.addi(
+                            arith.muli(chunk_source, tokens_per_chunk),
+                            chunk_offset,
+                        )
 
                     t_idx = arith.index_cast(ir.IndexType.get(), t_safe)
-                    x_row_base_div4.append(t_idx * c_k_div4)
+                    if const_expr(source_ready_k_major_a):
+                        x_row_base_div4.append(
+                            t_idx * arith.constant(k_ready_dim // 4, index=True)
+                        )
+                    else:
+                        x_row_base_div4.append(t_idx * c_k_div4)
 
                 def load_x_tile(base_k):
-                    base_k_div4 = (
-                        (base_k // c_a_pack)
-                        * arith.constant(int(a_elem_bytes), index=True)
-                    ) // arith.index(4)
+                    if const_expr(source_ready_k_major_a):
+                        k_batch_idx = base_k // arith.constant(
+                            k_ready_dim, index=True
+                        )
+                        k_local = base_k % arith.constant(
+                            k_ready_dim, index=True
+                        )
+                        base_k_div4 = (
+                            k_batch_idx
+                            * tokens_in
+                            * arith.constant(k_ready_dim // 4, index=True)
+                            + k_local // arith.index(4)
+                        )
+                    else:
+                        base_k_div4 = (
+                            (base_k // c_a_pack)
+                            * arith.constant(int(a_elem_bytes), index=True)
+                        ) // arith.index(4)
                     parts = []
                     for i in range_constexpr(num_x_loads):
                         idx_i32 = x_row_base_div4[i] + base_k_div4 + x_col_local_i32[i]
@@ -1643,6 +2084,7 @@ def compile_mixed_moe_gemm1_common(
                       Phase 1..N: B VMEM(distributed) + 2 ds_read(A, if avail) -> 4 MFMA(prev)
                       Phase N+1..: remaining B VMEM -> 4 MFMA(prev)
                     """
+                    wait_for_k_offset(next_k_dma_py)
                     abs_k = body_k_base_idx + arith.constant(next_k_load, index=True)
                     bk = abs_k // arith.constant(b_byte_div, index=True)
                     sk = abs_k // arith.constant(pack_K * 128, index=True)
@@ -1904,6 +2346,7 @@ def compile_mixed_moe_gemm1_common(
 
                 k1 = body_k_base_idx + arith.constant(tile_k, index=True)
                 rocdl.sched_barrier(0)
+                wait_for_k_offset(tile_k)
                 if const_expr(use_async_copy):
                     prefetch_x_to_lds(k1, body_lds_x_ping)
                 else:
@@ -2005,6 +2448,7 @@ def compile_mixed_moe_gemm1_common(
                     k_tail_rel = arith.constant(klen - tile_k, index=True)
                     k_tail1 = body_k_base_idx + k_tail_rel
                     x_regs_ping = []
+                    wait_for_k_offset(klen - tile_k)
                     if const_expr(use_async_copy):
                         prefetch_x_to_lds(k_tail1, body_lds_x_ping)
                     else:
@@ -3058,6 +3502,7 @@ def compile_mixed_moe_gemm1_common(
             with ir.InsertionPoint(if_blk.then_block):
                 ifexpert_of = scf.IfOp(exp_valid)
                 with ir.InsertionPoint(ifexpert_of.then_block):
+                    wait_for_tile_sources()
                     if const_expr(heterogeneous_b):
                         format_if = scf.IfOp(is_shared_expert, has_else=True)
                         with ir.InsertionPoint(format_if.then_block):
@@ -3116,6 +3561,10 @@ def compile_mixed_moe_gemm1_common(
                 i32_n_in,
                 i32_k_in,
                 i32_size_expert_ids_in,
+                arg_sorted_token_ids,
+                arg_expert_ids,
+                arg_expert_ids,
+                arg_expert_ids,
                 f32_swiglu_limit,
             )
 
@@ -3138,6 +3587,10 @@ def compile_mixed_moe_gemm1_common(
             i32_n_in: fx.Int32,
             i32_k_in: fx.Int32,
             i32_size_expert_ids_in: fx.Int32,
+            arg_source_ready: fx.Pointer,
+            arg_tile_source_masks: fx.Pointer,
+            arg_tile_schedule: fx.Pointer,
+            arg_source_work_queue: fx.Pointer,
             f32_swiglu_limit: fx.Float32,
         ):
             _emit_moe_gemm1(
@@ -3158,6 +3611,10 @@ def compile_mixed_moe_gemm1_common(
                 i32_n_in,
                 i32_k_in,
                 i32_size_expert_ids_in,
+                arg_source_ready,
+                arg_tile_source_masks,
+                arg_tile_schedule,
+                arg_source_work_queue,
                 f32_swiglu_limit,
             )
 
@@ -3185,6 +3642,17 @@ def compile_mixed_moe_gemm1_common(
         a_scale_one,
         xcd_swizzle,
         v2_output_layout,
+        source_ready_wait,
+        source_ready_chunk_major_a,
+        source_ready_source_count,
+        source_ready_chunks_per_source,
+        source_ready_k_batch_wait,
+        source_ready_k_major_a,
+        source_ready_queue_workers,
+        source_ready_queue_rounds,
+        source_ready_queue_eligible,
+        source_ready_queue_stage_counts,
+        source_ready_queue_stage_masks,
     )
     if heterogeneous_b:
         cache_tag += (shared_expert_id,)
@@ -3207,6 +3675,11 @@ def compile_mixed_moe_gemm1_common(
         i32_inter_in: fx.Int32,
         i32_k_in: fx.Int32,
         i32_size_expert_ids_in: fx.Int32,
+        i32_work_tiles: fx.Int32,
+        arg_source_ready: fx.Pointer,
+        arg_tile_source_masks: fx.Pointer,
+        arg_tile_schedule: fx.Pointer,
+        arg_source_work_queue: fx.Pointer,
         f32_swiglu_limit: fx.Float32,
         stream: fx.Stream,
     ):
@@ -3239,12 +3712,15 @@ def compile_mixed_moe_gemm1_common(
                 // arith.constant(2, index=True)
             )
 
-        c_pm_l = arith.constant(persist_m, index=True)
-        gy = (
-            arith.index_cast(ir.IndexType.get(), i32_size_expert_ids_in.ir_value())
-            + c_pm_l
-            - arith.constant(1, index=True)
-        ) // c_pm_l
+        if const_expr(source_ready_queue_workers > 0):
+            gy = arith.constant(source_ready_queue_workers, index=True)
+        else:
+            c_pm_l = arith.constant(persist_m, index=True)
+            gy = (
+                arith.index_cast(ir.IndexType.get(), i32_work_tiles.ir_value())
+                + c_pm_l
+                - arith.constant(1, index=True)
+            ) // c_pm_l
 
         if const_expr(heterogeneous_b):
             launcher = moe_gemm1(
@@ -3284,6 +3760,10 @@ def compile_mixed_moe_gemm1_common(
                 i32_inter_in,
                 i32_k_in,
                 i32_size_expert_ids_in,
+                arg_source_ready,
+                arg_tile_source_masks,
+                arg_tile_schedule,
+                arg_source_work_queue,
                 f32_swiglu_limit,
             )
         if const_expr(heterogeneous_b and waves_per_eu is not None):
@@ -3316,6 +3796,7 @@ def compile_mixed_moe_gemm1_common(
             i32_inter_in: fx.Int32,
             i32_k_in: fx.Int32,
             i32_size_expert_ids_in: fx.Int32,
+            i32_work_tiles: fx.Int32,
             f32_swiglu_limit: fx.Float32,
             stream: fx.Stream,
         ):
@@ -3337,6 +3818,11 @@ def compile_mixed_moe_gemm1_common(
                 i32_inter_in,
                 i32_k_in,
                 i32_size_expert_ids_in,
+                i32_work_tiles,
+                arg_sorted_token_ids,
+                arg_expert_ids,
+                arg_expert_ids,
+                arg_expert_ids,
                 f32_swiglu_limit,
                 stream,
             )
@@ -3360,6 +3846,11 @@ def compile_mixed_moe_gemm1_common(
             i32_inter_in: fx.Int32,
             i32_k_in: fx.Int32,
             i32_size_expert_ids_in: fx.Int32,
+            i32_work_tiles: fx.Int32,
+            arg_source_ready: fx.Pointer,
+            arg_tile_source_masks: fx.Pointer,
+            arg_tile_schedule: fx.Pointer,
+            arg_source_work_queue: fx.Pointer,
             f32_swiglu_limit: fx.Float32,
             stream: fx.Stream,
         ):
@@ -3381,6 +3872,11 @@ def compile_mixed_moe_gemm1_common(
                 i32_inter_in,
                 i32_k_in,
                 i32_size_expert_ids_in,
+                i32_work_tiles,
+                arg_source_ready,
+                arg_tile_source_masks,
+                arg_tile_schedule,
+                arg_source_work_queue,
                 f32_swiglu_limit,
                 stream,
             )
@@ -4119,6 +4615,34 @@ def compile_mixed_moe_gemm2_common(
                         ts_valid = arith.andi(t_valid, s_valid)
                         t_safe = arith.select(ts_valid, t_i32, arith.constant(0))
                         s_safe = arith.select(ts_valid, s_i32, arith.constant(0))
+                        if const_expr(source_ready_chunk_major_a):
+                            c_sources = arith.constant(
+                                source_ready_source_count, type=T.i32
+                            )
+                            c_chunks = arith.constant(
+                                source_ready_chunks_per_source, type=T.i32
+                            )
+                            tokens_per_source = arith.divui(
+                                arith.unwrap(tokens_i32), arith.unwrap(c_sources)
+                            )
+                            tokens_per_chunk = arith.divui(
+                                tokens_per_source, arith.unwrap(c_chunks)
+                            )
+                            source = arith.divui(
+                                arith.unwrap(t_safe), tokens_per_source
+                            )
+                            local = arith.remui(
+                                arith.unwrap(t_safe), tokens_per_source
+                            )
+                            chunk = arith.divui(local, tokens_per_chunk)
+                            chunk_offset = arith.remui(local, tokens_per_chunk)
+                            chunk_source = arith.addi(
+                                arith.muli(chunk, arith.unwrap(c_sources)), source
+                            )
+                            t_safe = arith.addi(
+                                arith.muli(chunk_source, tokens_per_chunk),
+                                chunk_offset,
+                            )
                         row_ts_i32 = t_safe * topk_i32 + s_safe
                         row_ts_idx = arith.index_cast(T.index, row_ts_i32)
 

@@ -32,6 +32,7 @@ __all__ = [
     "fence_release",
     "fence_system_acquire",
     "fence_system_release",
+    "load_i32_agent_acquire",
     "load_i32_system_acquire",
     "load_i64_global",
     "store_i32_system",
@@ -128,6 +129,19 @@ def load_i32_system_acquire(addr_i64):
         alignment=4,
         ordering=_llvm_d.AtomicOrdering.acquire,
         syncscope="one-as",
+    ).result
+
+
+def load_i32_agent_acquire(addr_i64):
+    """Agent-scope acquire i32 load from ``addr_i64``."""
+    ptr = _to_ptr_global(addr_i64)
+    _i32 = ir.IntegerType.get_signless(32)
+    return _llvm_d.LoadOp(
+        _i32,
+        ptr,
+        alignment=4,
+        ordering=_llvm_d.AtomicOrdering.acquire,
+        syncscope=fx.rocdl.SyncScope.AgentOneAs,
     ).result
 
 
