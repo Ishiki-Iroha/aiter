@@ -45,6 +45,12 @@ def parse_args():
         "--tiles-per-source", type=int, choices=(1, 2, 4, 8), default=1
     )
     parser.add_argument("--samples", type=int, default=100)
+    parser.add_argument("--epoch-replays", type=int, default=0)
+    parser.add_argument("--graph-replays", type=int, default=0)
+    parser.add_argument("--relay-device", type=int, default=-1)
+    parser.add_argument("--r-workers", type=int, choices=(1, 2, 4, 8), default=1)
+    parser.add_argument("--peer-table", action="store_true")
+    parser.add_argument("--compute-device", type=int, default=0)
     args = parser.parse_args()
     if args.tile_m != 32:
         parser.error("the micro proof currently requires --tile-m=32")
@@ -56,6 +62,29 @@ def parse_args():
         parser.error("--num-waves must divide --tile-n")
     if args.samples <= 0:
         parser.error("--samples must be positive")
+    if args.epoch_replays < 0:
+        parser.error("--epoch-replays must be non-negative")
+    if args.graph_replays < 0:
+        parser.error("--graph-replays must be non-negative")
+    if not 0 <= args.compute_device < torch.cuda.device_count():
+        parser.error("--compute-device is outside the visible GPU range")
+    if args.relay_device < 0:
+        args.relay_device = args.compute_device
+    if not 0 <= args.relay_device < torch.cuda.device_count():
+        parser.error("--relay-device is outside the visible GPU range")
+    if (
+        args.relay_device != args.compute_device
+        and not torch.cuda.can_device_access_peer(
+            args.compute_device, args.relay_device
+        )
+    ):
+        parser.error("compute GPU cannot access --relay-device")
+    if args.r_workers > 1 and (args.epoch_replays or args.graph_replays):
+        parser.error("multi-R epoch replay requires epoch-tagged source_done")
+    if args.peer_table and args.relay_device != args.compute_device:
+        parser.error("--peer-table and --relay-device are mutually exclusive")
+    if args.peer_table and args.sources != torch.cuda.device_count():
+        parser.error("--peer-table requires one visible GPU per source")
     return args
 
 
@@ -163,11 +192,53 @@ def summarize(samples):
 
 def main():
     args = parse_args()
-    torch.cuda.set_device(0)
-    device = torch.device("cuda", 0)
+    torch.cuda.set_device(args.compute_device)
+    device = torch.device("cuda", args.compute_device)
     work_tiles = args.sources * args.tiles_per_source
     rows = args.tile_m * work_tiles
     payload = make_payload(args, device)
+    relay_src = payload["packed_src"]
+    peer_source_payloads = None
+    relay_peer_ptrs = None
+    if args.relay_device != args.compute_device:
+        relay_device = torch.device("cuda", args.relay_device)
+        relay_src = payload["packed_src"].to(relay_device)
+        torch.cuda.synchronize(relay_device)
+    elif args.peer_table:
+        value_bytes_per_source = payload["value_bytes"] // args.sources
+        scale_bytes_per_source = payload["scale_bytes"] // args.sources
+        peer_source_payloads = []
+        peer_ptr_values = []
+        for source in range(args.sources):
+            source_payload = torch.cat(
+                (
+                    payload["packed_src"].narrow(
+                        0,
+                        source * value_bytes_per_source,
+                        value_bytes_per_source,
+                    ),
+                    payload["packed_src"].narrow(
+                        0,
+                        payload["value_bytes"]
+                        + source * scale_bytes_per_source,
+                        scale_bytes_per_source,
+                    ),
+                )
+            ).contiguous()
+            source_device_index = (
+                args.compute_device + source
+            ) % args.sources
+            if source_device_index != args.compute_device:
+                source_device = torch.device("cuda", source_device_index)
+                source_payload = source_payload.to(source_device)
+                torch.cuda.synchronize(source_device)
+            peer_source_payloads.append(source_payload)
+            peer_ptr_values.append(source_payload.data_ptr())
+        relay_peer_ptrs = torch.tensor(
+            peer_ptr_values,
+            dtype=torch.int64,
+            device=device,
+        )
     weight, weight_scale = make_weight(args, device)
     tile_row_base = (
         torch.arange(work_tiles, dtype=torch.int32, device=device)
@@ -177,6 +248,10 @@ def main():
         work_tiles, dtype=torch.int32, device=device
     )
     ready = torch.zeros(args.sources, dtype=torch.int32, device=device)
+    source_done = torch.zeros(
+        args.sources, dtype=torch.int32, device=device
+    )
+    epoch_value = torch.ones(1, dtype=torch.int32, device=device)
     state = torch.zeros(STATE_WORDS, dtype=torch.int32, device=device)
     timeline = torch.zeros(
         (TIMELINE_EVENTS, args.sources), dtype=torch.int64, device=device
@@ -230,6 +305,8 @@ def main():
         wait_ready,
         publish_ready,
         record_timeline=False,
+        epoch=1,
+        epoch_tensor=None,
         enable_wait=True,
         enable_timeline=True,
     ):
@@ -242,7 +319,7 @@ def main():
             tile_row_base,
             expert_ids,
             work_scale,
-            payload["packed_src"],
+            relay_src,
             payload["packed_dst"],
             state,
             ready,
@@ -250,11 +327,15 @@ def main():
             torch.cuda.current_stream(),
             g_workers=g_workers,
             r_workers=r_workers,
-            relay_stride=2 if r_workers else 2,
+            relay_stride=1 if r_workers > 1 else 2,
             wait_ready=wait_ready,
             publish_ready=publish_ready,
             timeline=timeline,
             record_timeline=record_timeline,
+            epoch=epoch,
+            epoch_tensor=epoch_tensor,
+            source_done=source_done,
+            relay_peer_ptrs=relay_peer_ptrs,
             enable_wait=enable_wait,
             enable_timeline=enable_timeline,
             **common,
@@ -275,7 +356,7 @@ def main():
             x=payload["x_dst"],
             scale_x=payload["scale_dst"],
             g_workers=0,
-            r_workers=1,
+            r_workers=args.r_workers,
             wait_ready=True,
             publish_ready=True,
         )
@@ -316,7 +397,7 @@ def main():
             x=payload["x_src"],
             scale_x=payload["scale_src"],
             g_workers=1,
-            r_workers=1,
+            r_workers=args.r_workers,
             wait_ready=False,
             publish_ready=False,
         )
@@ -330,9 +411,20 @@ def main():
             x=payload["x_dst"],
             scale_x=payload["scale_dst"],
             g_workers=1,
-            r_workers=1,
+            r_workers=args.r_workers,
             wait_ready=True,
             publish_ready=True,
+        )
+
+    def fused_rg_epoch():
+        launch_proof(
+            x=payload["x_dst"],
+            scale_x=payload["scale_dst"],
+            g_workers=1,
+            r_workers=args.r_workers,
+            wait_ready=True,
+            publish_ready=True,
+            epoch_tensor=epoch_value,
         )
 
     def fused_rg_timed():
@@ -340,7 +432,7 @@ def main():
             x=payload["x_dst"],
             scale_x=payload["scale_dst"],
             g_workers=1,
-            r_workers=1,
+            r_workers=args.r_workers,
             wait_ready=True,
             publish_ready=True,
             record_timeline=True,
@@ -351,7 +443,7 @@ def main():
             x=payload["x_dst"],
             scale_x=payload["scale_dst"],
             g_workers=1,
-            r_workers=1,
+            r_workers=args.r_workers,
             wait_ready=True,
             publish_ready=True,
             record_timeline=True,
@@ -361,6 +453,7 @@ def main():
     def prepare(*, ready_value):
         state.zero_()
         ready.fill_(ready_value)
+        source_done.zero_()
         timeline.zero_()
         payload["x_dst"].view(torch.uint8).fill_(0xFF)
         payload["scale_dst"].zero_()
@@ -398,7 +491,9 @@ def main():
         "active_g_final": fused_state[STATE_ACTIVE_G],
         "active_r_final": fused_state[STATE_ACTIVE_R],
         "completed_g_mismatch": int(fused_state[STATE_COMPLETED_G] != 1),
-        "completed_r_mismatch": int(fused_state[STATE_COMPLETED_R] != 1),
+        "completed_r_mismatch": int(
+            fused_state[STATE_COMPLETED_R] != args.r_workers
+        ),
         "gemm_tile_count_mismatch": int(
             fused_state[STATE_GEMM_TILES] != work_tiles
         ),
@@ -430,6 +525,103 @@ def main():
         raise AssertionError(
             f"single-chain dependency correctness failed: {correctness}; "
             f"state={fused_state}"
+        )
+
+    def collect_replay_report(replays, total_us):
+        replay_state = state.cpu().tolist()
+        report = {
+            "replays": replays,
+            "total_us": total_us,
+            "average_us": total_us / replays,
+            "ready_mismatches": int((ready != replays).sum().item()),
+            "value_dst_byte_mismatches": int(
+                (
+                    payload["x_dst"].view(torch.uint8)
+                    != payload["x_src"].view(torch.uint8)
+                ).sum().item()
+            ),
+            "scale_dst_byte_mismatches": int(
+                (payload["scale_dst"] != payload["scale_src"]).sum().item()
+            ),
+            "output_byte_mismatches": int(
+                (
+                    work_out.view(torch.uint8)
+                    != native_out.view(torch.uint8)
+                ).sum().item()
+            ),
+            "output_scale_byte_mismatches": int(
+                (work_scale != native_scale).sum().item()
+            ),
+            "active_g_final": replay_state[STATE_ACTIVE_G],
+            "active_r_final": replay_state[STATE_ACTIVE_R],
+            "completed_g_mismatch": int(
+                replay_state[STATE_COMPLETED_G] != replays
+            ),
+            "completed_r_mismatch": int(
+                replay_state[STATE_COMPLETED_R] != replays
+            ),
+            "gemm_tile_count_mismatch": int(
+                replay_state[STATE_GEMM_TILES] != work_tiles * replays
+            ),
+            "relay_pass_count_mismatch": int(
+                replay_state[STATE_RELAY_PASSES]
+                != args.sources * replays
+            ),
+        }
+        failures = {
+            name: value
+            for name, value in report.items()
+            if name not in {"replays", "total_us", "average_us"} and value
+        }
+        if failures:
+            raise AssertionError(
+                f"epoch replay correctness failed: {failures}; "
+                f"state={replay_state}"
+            )
+        return report
+
+    if args.epoch_replays or args.graph_replays:
+        # Compile and warm the exact epoch-tensor binary outside replay timing.
+        prepare(ready_value=0)
+        epoch_value.fill_(1)
+        fused_rg_epoch()
+        torch.cuda.synchronize()
+
+    epoch_replay = None
+    if args.epoch_replays:
+        prepare(ready_value=0)
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        for replay_epoch in range(1, args.epoch_replays + 1):
+            epoch_value.fill_(replay_epoch)
+            fused_rg_epoch()
+        end.record()
+        end.synchronize()
+        epoch_replay = collect_replay_report(
+            args.epoch_replays,
+            start.elapsed_time(end) * 1000.0,
+        )
+
+    graph_replay = None
+    if args.graph_replays:
+        prepare(ready_value=0)
+        epoch_value.zero_()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            epoch_value.add_(1)
+            fused_rg_epoch()
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        for _ in range(args.graph_replays):
+            graph.replay()
+        end.record()
+        end.synchronize()
+        graph_replay = collect_replay_report(
+            args.graph_replays,
+            start.elapsed_time(end) * 1000.0,
         )
 
     metrics = {
@@ -641,6 +833,31 @@ def main():
     timeline_overhead_ratio = statistics.median(
         timeline_overhead_ratio_samples
     )
+    replay_reports = [
+        item for item in (epoch_replay, graph_replay) if item is not None
+    ]
+    for replay_report in replay_reports:
+        replay_average_us = replay_report["average_us"]
+        replay_unhidden = max(
+            0.0,
+            min(1.0, (replay_average_us - g_us) / r_us),
+        )
+        replay_report["hidden_comm_ratio"] = 1.0 - replay_unhidden
+        replay_report["unhidden_comm_ratio"] = replay_unhidden
+        replay_report["speedup"] = serial_us / replay_average_us
+        replay_report["overhead_vs_fused_ratio"] = (
+            replay_average_us / fused_us - 1.0
+        )
+        replay_report["performance_pass"] = (
+            replay_report["hidden_comm_ratio"] >= 0.80
+            and replay_report["speedup"] >= 1.50
+            and replay_report["overhead_vs_fused_ratio"] <= 0.02
+        )
+    replay_pass = (
+        all(item["performance_pass"] for item in replay_reports)
+        if replay_reports
+        else None
+    )
     if args.sources == 1 and args.tiles_per_source == 1:
         micro_pass = fused_us < serial_us and fused_us - independent_us <= 15.0
     elif args.sources == 1:
@@ -691,7 +908,10 @@ def main():
         "timeline_copy_windows": timeline_copy_windows,
         "timeline_pairs": timeline_pairs,
         "timeline_median_offsets": timeline_median_offsets,
-        "micro_pass": micro_pass
+        "replay_pass": replay_pass,
+        "micro_pass": (
+            replay_pass if replay_pass is not None else micro_pass
+        )
         and abs(timeline_overhead_ratio) <= 0.05
         and all_copy_windows_overlap,
     }
@@ -705,10 +925,12 @@ def main():
             "payload_bytes": payload["packed_src"].numel(),
             "g_work_tiles": work_tiles,
             "g_workers": 1,
-            "r_workers": 1,
+            "r_workers": args.r_workers,
         },
         "correctness": correctness,
         "state": fused_state,
+        "epoch_replay": epoch_replay,
+        "graph_replay": graph_replay,
         "summary": summary,
         "analysis": analysis,
     }
@@ -737,6 +959,7 @@ def main():
         f"over_pipeline_ideal={analysis['pipeline_over_ideal_estimate_us']:.3f}us "
         f"all_copy_windows_overlap={int(all_copy_windows_overlap)} "
         f"beats_serial={int(analysis['fused_beats_serial'])} "
+        f"replay_pass={replay_pass} "
         f"pass={int(analysis['micro_pass'])}",
         flush=True,
     )

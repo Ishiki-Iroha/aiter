@@ -34,9 +34,9 @@ class _LdsF32View:
 
 # fmt: off
 @flyc.jit
-def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_scale, a_scale, mfma, epi, a_buf,
+def do_tile(m_tile, n_tile_base, expert, tile_row_base, sched, a_gather, a_s2r, b_loader, b_scale, a_scale, mfma, epi, a_buf,
     a_scale_lds, a_lds_i32, K_ITERS, M_REPEAT, NUM_ACC_N, A_K_STEP_BYTES, pipe_weights,
-    mfma_amajor, async_a_copy, trb_rsrc):
+    mfma_amajor, async_a_copy):
 # fmt: on
     N_ACC = M_REPEAT * NUM_ACC_N
     NUM_B_SCALE = NUM_ACC_N // _PACK
@@ -46,7 +46,6 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
     )
     SB_STATE_END = B_STATE_END + NUM_B_SCALE
     last = fx.Int32(K_ITERS - 1)
-    tile_row_base = _buffer_load(trb_rsrc, m_tile, fx.Int32)
     b_row = sched.gate_base_row(expert) + n_tile_base
     a_gather.for_tile(tile_row_base)
     if const_expr(pipe_weights):
@@ -271,7 +270,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
     model_dim, inter_dim, sort_block_m, tile_n, num_waves, n_per_wave, wave_id,
     m_repeat, num_acc_n, a_k_step_bytes, total_threads, k_iters, a_lds_i32, n_tiles,
     expert_offset, b_cache_modifier, swizzle_a, pipe_weights, mfma_amajor, async_a_copy,
-    use_tile_resource, swiglu_limit=0.0):
+    use_tile_resource, swiglu_limit=0.0, descriptor_resolver=None):
     # fmt: on
     """Build the GEMM1 atoms and return its expert resolver and tile runner."""
     sched = TileScheduler(
@@ -316,18 +315,25 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
 
     def expert_of_flat(flat):
         m_tile, _n = _decode(flat)
-        return sched.expert_of(m_tile)
+        if descriptor_resolver is None:
+            return sched.expert_of(m_tile)
+        _tile_row_base, expert = descriptor_resolver(m_tile)
+        return expert
 
     def do_scheduled_tile(flat):
         m_tile, n_tile = _decode(flat)
         n_tile_base = n_wave_base + n_tile * fx.Int32(tile_n)
-        expert = sched.expert_of(m_tile)
+        if descriptor_resolver is None:
+            tile_row_base = _buffer_load(trb_rsrc, m_tile, fx.Int32)
+            expert = sched.expert_of(m_tile)
+        else:
+            tile_row_base, expert = descriptor_resolver(m_tile)
         # fmt: off
-        do_tile(m_tile, n_tile_base, expert, sched, a_gather,
+        do_tile(m_tile, n_tile_base, expert, tile_row_base, sched, a_gather,
             a_s2r, b_loader, b_scale, a_scale, mfma, epi, a_buf,
             a_scale_lds, a_lds_i32, k_iters, m_repeat, num_acc_n,
             a_k_step_bytes, pipe_weights, mfma_amajor, async_a_copy,
-            trb_rsrc)
+        )
         # fmt: on
 
     return expert_of_flat, do_scheduled_tile
