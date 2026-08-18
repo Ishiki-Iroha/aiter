@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import functools
 import importlib
 
 import pytest
 import torch
 
-from aiter import ActivationType
+from aiter import ActivationType, QuantType, dtypes
 from aiter.ops.flydsl.moe_stage1_ready import (
     PreparedStage1Input,
     Stage1ReadyPlan,
@@ -181,3 +182,126 @@ def test_flydsl_fused_moe_wrapper_forwards_ready_plan(monkeypatch):
     )
 
     assert captured["ready_plan"] is plan
+
+
+def test_fused_moe_2stages_uses_physical_ids_only_for_stage1(monkeypatch):
+    fused_moe = importlib.import_module("aiter.fused_moe")
+    moe_kernels = importlib.import_module("aiter.ops.flydsl.moe_kernels")
+    flydsl_ops = importlib.import_module("aiter.ops.flydsl")
+
+    token_num, model_dim, inter_dim, experts, topk = 4, 32, 32, 2, 2
+    logical_sorted_ids = torch.arange(token_num * topk, dtype=torch.int32)
+    physical_load_ids = torch.tensor([3, 2, 1, 0, 3, 2, 1, 0], dtype=torch.int32)
+    sorted_expert_ids = torch.zeros(token_num * topk, dtype=torch.int32)
+    num_valid_ids = torch.tensor([token_num * topk], dtype=torch.int32)
+    sorted_weights = torch.ones(token_num * topk, dtype=torch.float32)
+    plan = _make_plan()
+    prepared = PreparedStage1Input(
+        values=torch.empty((token_num, model_dim), dtype=dtypes.fp8),
+        scales=torch.empty(
+            (token_num, model_dim // 32), dtype=dtypes.fp8_e8m0
+        ),
+        load_sorted_ids=physical_load_ids,
+        ready_plan=plan,
+    )
+    hidden_states = torch.empty((token_num, model_dim), dtype=torch.bfloat16)
+    w1 = torch.empty(
+        (experts, 2 * inter_dim, model_dim // 2), dtype=dtypes.fp4x2
+    )
+    w2 = torch.empty((experts, model_dim, inter_dim // 2), dtype=dtypes.fp4x2)
+    w1_scale = torch.empty(
+        (experts, 2 * inter_dim, model_dim // 32), dtype=dtypes.fp8_e8m0
+    )
+    w2_scale = torch.empty(
+        (experts, model_dim, inter_dim // 32), dtype=dtypes.fp8_e8m0
+    )
+    moe_out = torch.empty((token_num, model_dim), dtype=torch.bfloat16)
+    stage1_out = torch.empty(
+        (token_num, topk, inter_dim), dtype=torch.float8_e4m3fn
+    )
+    stage1_out_scale = torch.empty(
+        (token_num * topk, inter_dim // 32), dtype=dtypes.fp8_e8m0
+    )
+    captured = {}
+
+    def capture_stage1(**kwargs):
+        captured["stage1"] = kwargs
+        return stage1_out, stage1_out_scale
+
+    def capture_stage2(
+        inter_states,
+        _w1,
+        _w2,
+        sorted_token_ids,
+        _sorted_expert_ids,
+        _num_valid_ids,
+        out,
+        _topk,
+        **_kwargs,
+    ):
+        captured["stage2_inter"] = inter_states
+        captured["stage2_ids"] = sorted_token_ids
+        captured["stage2_out"] = out
+
+    metadata = fused_moe.MOEMetadata(
+        stage1=functools.partial(
+            fused_moe._flydsl_stage1_wrapper, kernelName="prepared_stage1_test"
+        ),
+        stage2=capture_stage2,
+        block_m=32,
+        ksplit=1,
+        fuse_quant="fp8",
+        skip_inter_quant=True,
+    )
+    monkeypatch.setattr(fused_moe, "get_2stage_cfgs", lambda *_args, **_kwargs: metadata)
+    monkeypatch.setattr(
+        moe_kernels,
+        "get_flydsl_kernel_params",
+        lambda _name: {
+            "tile_m": 32,
+            "tile_n": 256,
+            "tile_k": 256,
+            "a_dtype": "fp8",
+            "b_dtype": "fp4",
+            "out_dtype": "fp8",
+            "gate_mode": "interleave",
+        },
+    )
+    monkeypatch.setattr(flydsl_ops, "flydsl_moe_stage1", capture_stage1)
+
+    def unexpected_quant(*_args, **_kwargs):
+        raise AssertionError("prepared Stage1 input must skip activation quantization")
+
+    monkeypatch.setattr(
+        fused_moe, "fused_dynamic_mxfp8_quant_moe_sort", unexpected_quant
+    )
+
+    result = fused_moe.fused_moe_2stages(
+        hidden_states,
+        w1,
+        w2,
+        topk,
+        logical_sorted_ids,
+        sorted_weights,
+        sorted_expert_ids,
+        num_valid_ids,
+        moe_out,
+        True,
+        32,
+        activation=ActivationType.Silu,
+        quant_type=QuantType.per_1x32,
+        q_dtype_a=dtypes.fp8,
+        q_dtype_w=dtypes.fp4x2,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        _prepared_stage1=prepared,
+    )
+
+    assert result is moe_out
+    assert captured["stage1"]["a"] is prepared.values
+    assert captured["stage1"]["a1_scale"] is prepared.scales
+    assert captured["stage1"]["sorted_token_ids"] is physical_load_ids
+    assert captured["stage1"]["ready_plan"] is plan
+    assert captured["stage2_inter"] is stage1_out
+    assert captured["stage2_ids"] is logical_sorted_ids
+    assert captured["stage2_out"] is moe_out
