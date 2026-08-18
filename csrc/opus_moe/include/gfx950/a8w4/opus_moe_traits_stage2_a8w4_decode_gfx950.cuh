@@ -68,8 +68,19 @@ struct OpusMoeStage2A8W4DecodeShape
     // pressure from the wider decode mainloop; K3 keeps the tuned resources.
     static constexpr int ROUTE_OUT_MAX_MIN_BLOCKS_PER_CU =
         IS_BM64_BN256 && K_TILES >= 4 ? 2 : 4;
+#if defined(__clang_major__) && __clang_major__ >= 23
+    // Clang 23 spills the BM64/BN256 K3 route-output kernel while trying to
+    // honor the four-CTA launch bound (28 VGPR spills / 84 B scratch per
+    // thread on gfx950).  This shape already uses 33792 B LDS per CTA, so the
+    // relaxed bound does not reduce its effective CTA residency; it lets the
+    // allocator use 148 VGPR and keeps the hot decode loop scratch-free.
+    static constexpr bool RELAX_CLANG23_BM64_K3_LAUNCH_BOUND =
+        !DIRECT_ATOMIC_OUT && IS_BM64_BN256 && K_TILES == 3;
+#else
+    static constexpr bool RELAX_CLANG23_BM64_K3_LAUNCH_BOUND = false;
+#endif
     static constexpr int DEFAULT_ROUTE_OUT_MIN_BLOCKS_PER_CU =
-        ROUTE_OUT_MAX_MIN_BLOCKS_PER_CU;
+        RELAX_CLANG23_BM64_K3_LAUNCH_BOUND ? 1 : ROUTE_OUT_MAX_MIN_BLOCKS_PER_CU;
     static constexpr int DEFAULT_MIN_BLOCKS_PER_CU =
         !DIRECT_ATOMIC_OUT ? DEFAULT_ROUTE_OUT_MIN_BLOCKS_PER_CU : (IS_BM16 ? 4 : 2);
     static constexpr int REQUESTED_MIN_BLOCKS_PER_CU =
