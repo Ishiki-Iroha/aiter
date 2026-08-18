@@ -16,9 +16,11 @@ the ready-aware Stage1 kernel.  Both paths reuse the ordinary Stage2 contract.
 from __future__ import annotations
 
 import argparse
+import functools
 import importlib
 import os
 import statistics
+from dataclasses import replace
 
 import torch
 import torch.distributed as dist
@@ -40,6 +42,7 @@ from aiter.fused_moe import _fused_moe_impl
 from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.flydsl.moe_stage1_ag import (
+    TP_AG_READY_V1_KID,
     TpStage1AgConfig,
     close_tp_stage1_ag_backends,
     get_tp_stage1_ag_backend,
@@ -216,6 +219,7 @@ def reference_call(
     weights,
     padded_rows,
     capture_calls=None,
+    force_plain_tpag_stage1: bool = False,
 ):
     w1, w1_scale, w2, w2_scale = weights
     hidden, topk_weights, topk_ids = pad_local_inputs(
@@ -226,6 +230,25 @@ def reference_call(
     global_ids = all_gather(topk_ids)
     fused_moe_module = importlib.import_module("aiter.fused_moe")
     fused_moe_module.kernel_bench_callable = capture_calls
+    metadata_transform = None
+    if force_plain_tpag_stage1:
+        def metadata_transform(metadata):
+            return replace(
+                metadata,
+                stage1=functools.partial(
+                    fused_moe_module._flydsl_stage1_wrapper,
+                    kernelName=TP_AG_READY_V1_KID,
+                    activation=ActivationType.Silu,
+                    inter_dim_pad=0,
+                    model_dim_pad=0,
+                ),
+                block_m=64,
+                ksplit=1,
+                run_1stage=False,
+                has_bias=False,
+                fuse_quant="fp8",
+                prequant=True,
+            )
     try:
         return _fused_moe_impl(
             hidden_states=global_hidden,
@@ -239,6 +262,8 @@ def reference_call(
             w2_scale=w2_scale,
             dtype=torch.bfloat16,
             gate_mode=GateMode.INTERLEAVE.value,
+            _q_dtype_a=dtypes.fp8 if force_plain_tpag_stage1 else None,
+            _metadata_transform=metadata_transform,
         )
     finally:
         fused_moe_module.kernel_bench_callable = None
@@ -510,6 +535,16 @@ def main() -> None:
             padded_rows,
             reference_calls,
         )
+        flydsl_reference_calls = []
+        flydsl_reference = reference_call(
+            hidden,
+            topk_weights,
+            topk_ids,
+            weights,
+            padded_rows,
+            flydsl_reference_calls,
+            force_plain_tpag_stage1=True,
+        )
         candidate = candidate_call(
             backend,
             hidden,
@@ -553,6 +588,13 @@ def main() -> None:
             sizes=sizes,
             padded_rows=padded_rows,
         )
+        flydsl_reference_metrics = validate_outputs(
+            reference,
+            flydsl_reference,
+            group,
+            sizes=sizes,
+            padded_rows=padded_rows,
+        )
         all_ready_metrics = validate_outputs(
             reference,
             all_ready_output,
@@ -574,6 +616,9 @@ def main() -> None:
         reference_stage2_call = next(
             call for name, call in reference_calls if name == "stage2"
         )
+        flydsl_reference_stage1_call = next(
+            call for name, call in flydsl_reference_calls if name == "stage1"
+        )
         candidate_stage1_call = next(
             call for name, call in candidate_calls if name == "stage1"
         )
@@ -593,6 +638,12 @@ def main() -> None:
         reference_stage2_ms = time_call(
             reference_stage2_call, group, args.warmup, args.iterations
         )
+        flydsl_reference_stage1_ms = time_call(
+            flydsl_reference_stage1_call,
+            group,
+            args.warmup,
+            args.iterations,
+        )
         candidate_stage1_ms = time_call(
             run_candidate_stage1_all_ready,
             group,
@@ -606,6 +657,19 @@ def main() -> None:
         reference_ms = time_call(
             lambda: reference_call(
                 hidden, topk_weights, topk_ids, weights, padded_rows
+            ),
+            group,
+            args.warmup,
+            args.iterations,
+        )
+        flydsl_reference_ms = time_call(
+            lambda: reference_call(
+                hidden,
+                topk_weights,
+                topk_ids,
+                weights,
+                padded_rows,
+                force_plain_tpag_stage1=True,
             ),
             group,
             args.warmup,
@@ -683,15 +747,18 @@ def main() -> None:
                     "physical_global_tokens": padded_rows * world,
                     "sizes": sizes,
                     "eager_correctness": eager_metrics,
+                    "flydsl_reference_correctness": flydsl_reference_metrics,
                     "all_ready_correctness": all_ready_metrics,
                     "serial_correctness": serial_metrics,
                     "workspace_correctness": workspace_metrics,
                     "graph_correctness": graph_metrics,
                     "reference_bf16_ag_plus_moe_ms": reference_ms,
+                    "reference_bf16_ag_plus_flydsl_moe_ms": flydsl_reference_ms,
                     "fused_quantized_ag_stage1_plus_stage2_ms": candidate_ms,
                     "same_work_all_ready_full_ms": candidate_all_ready_ms,
                     "same_work_serial_full_ms": candidate_serial_ms,
                     "reference_stage1_ms": reference_stage1_ms,
+                    "reference_flydsl_stage1_ms": flydsl_reference_stage1_ms,
                     "reference_stage2_ms": reference_stage2_ms,
                     "candidate_stage1_all_ready_ms": candidate_stage1_ms,
                     "candidate_stage2_ms": candidate_stage2_ms,
@@ -699,6 +766,9 @@ def main() -> None:
                         candidate_ms - candidate_stage1_ms - candidate_stage2_ms
                     ),
                     "speedup": reference_ms / candidate_ms,
+                    "speedup_vs_flydsl_reference": (
+                        flydsl_reference_ms / candidate_ms
+                    ),
                     "same_work_stage1_all_ready_ms": all_ready_stage1_path_ms,
                     "same_work_stage1_fused_ms": fused_stage1_path_ms,
                     "same_work_stage1_serial_ms": serial_stage1_path_ms,
