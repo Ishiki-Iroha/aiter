@@ -27,7 +27,7 @@ from aiter.ops.flydsl.kernels.mega_moe.quant import (
 )
 from aiter.ops.flydsl.moe_stage1_ready import (
     PreparedStage1Input,
-    Stage1ReadyPlan,
+    Stage1ReadyPlanV2,
 )
 
 logger = logging.getLogger("aiter")
@@ -35,7 +35,11 @@ logger = logging.getLogger("aiter")
 TP_AG_READY_V1_KID = (
     "flydsl_moe1_afp8_wfp4_bf16_t64x384x256_tpag_v1"
 )
-TP_AG_READY_V1_MIN_GLOBAL_TOKENS = 2048
+TP_AG_READY_V2_KID = (
+    "flydsl_moe1_afp8_wfp4_bf16_t64x384x256_tpag_v2"
+)
+TP_AG_READY_V2_N_PARTITIONS = 2
+TP_AG_READY_V2_MIN_GLOBAL_TOKENS = 2048
 
 
 def signed_i32(value: int) -> int:
@@ -201,21 +205,23 @@ class TpStage1AgConfig:
 
     def validate(self, world: int) -> None:
         if world != 8:
-            raise ValueError("TP_AG_READY_V1 currently requires exactly 8 ranks")
+            raise ValueError("TP_AG_READY_V2 currently requires exactly 8 ranks")
         if self.hidden != 7168 or self.experts != 384 or self.topk != 6:
             raise ValueError(
-                "TP_AG_READY_V1 supports only H=7168, E=384, topk=6"
+                "TP_AG_READY_V2 supports only H=7168, E=384, topk=6"
             )
         if world * self.chunks_per_source > 32:
             raise ValueError("ready dependencies must fit one int32 mask")
-        if not 1 <= self.source_group_split < world - 1:
-            raise ValueError("source_group_split must divide the remote ranks")
+        if not 1 <= self.source_group_split <= world - 1:
+            raise ValueError(
+                "source_group_split must be a positive sources-per-ready group size"
+            )
         if self.slot_count < 2:
             raise ValueError("at least two workspace slots are required")
-        if self.min_global_tokens < TP_AG_READY_V1_MIN_GLOBAL_TOKENS:
+        if self.min_global_tokens < TP_AG_READY_V2_MIN_GLOBAL_TOKENS:
             raise ValueError(
-                "TP_AG_READY_V1 requires min_global_tokens >= "
-                f"{TP_AG_READY_V1_MIN_GLOBAL_TOKENS} so Stage2 uses a "
+                "TP_AG_READY_V2 requires min_global_tokens >= "
+                f"{TP_AG_READY_V2_MIN_GLOBAL_TOKENS} so Stage2 uses a "
                 "block_m=64-compatible kernel"
             )
 
@@ -285,6 +291,25 @@ class _TpStage1AgSlot:
             device=self.device,
         )
         self.work_queue = torch.zeros(32, dtype=torch.int32, device=self.device)
+        partitions = TP_AG_READY_V2_N_PARTITIONS
+        max_sorted_rows = (
+            self.global_rows * self.config.topk
+            + self.config.experts * 64
+            - self.config.topk
+        )
+        tile_capacity = (max_sorted_rows + 63) // 64
+        self.expert_queue_state = torch.zeros(
+            2 * partitions + tile_capacity * partitions,
+            dtype=torch.int32,
+            device=self.device,
+        )
+        self.expert_cursor = self.expert_queue_state[:partitions]
+        self.completed_tiles = self.expert_queue_state[
+            partitions : 2 * partitions
+        ]
+        self.tile_claimed = self.expert_queue_state[2 * partitions :].view(
+            tile_capacity, partitions
+        )
 
         local_ready_mask = sum(
             1 << (self.rank * chunks + chunk) for chunk in range(chunks)
@@ -293,16 +318,15 @@ class _TpStage1AgSlot:
         cumulative_mask = local_ready_mask
         published_masks: list[int] = []
         stage_masks = [self.local_ready_mask]
-        split = self.config.source_group_split
+        group_size = self.config.source_group_split
         for chunk in range(chunks):
-            for source in backend.source_order[:split]:
-                cumulative_mask |= 1 << (source * chunks + chunk)
-            published_masks.append(signed_i32(cumulative_mask))
-            for source in backend.source_order[split:]:
-                cumulative_mask |= 1 << (source * chunks + chunk)
-            full_mask = signed_i32(cumulative_mask)
-            published_masks.append(full_mask)
-            stage_masks.append(full_mask)
+            for group_begin in range(0, len(backend.source_order), group_size):
+                for source in backend.source_order[
+                    group_begin : group_begin + group_size
+                ]:
+                    cumulative_mask |= 1 << (source * chunks + chunk)
+                published_masks.append(signed_i32(cumulative_mask))
+            stage_masks.append(signed_i32(cumulative_mask))
         self.schedule_stage_masks = tuple(stage_masks)
         self.full_ready_mask = signed_i32((1 << (self.world * chunks)) - 1)
         self.ready = torch.full(
@@ -374,7 +398,7 @@ class _TpStage1AgSlot:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         local_rows = hidden_local.shape[0]
         if hidden_local.dtype != torch.bfloat16 or hidden_local.shape[1] != self.config.hidden:
-            raise TypeError("TP_AG_READY_V1 requires contiguous BF16 [M, 7168] input")
+            raise TypeError("TP_AG_READY_V2 requires contiguous BF16 [M, 7168] input")
         if local_rows > self.padded_rows:
             raise ValueError("local rows exceed the selected workspace bucket")
         if topk_ids_local.shape != (local_rows, self.config.topk):
@@ -410,6 +434,7 @@ class _TpStage1AgSlot:
         )
         self.ready.fill_(self.local_ready_mask)
         self.work_queue.zero_()
+        self.expert_queue_state.zero_()
         if submit_transport:
             self.native_submit.enqueue()
         self.ca_comm.all_gather_reg_limited_pair(
@@ -440,7 +465,7 @@ class _TpStage1AgSlot:
     ) -> PreparedStage1Input:
         del sorted_weights
         if int(metadata.block_m) != 64:
-            raise ValueError("TP_AG_READY_V1 requires sort block_m=64")
+            raise ValueError("TP_AG_READY_V2 requires sort block_m=64")
         tile_source_masks = build_tile_source_masks(
             sorted_ids,
             sorted_expert_ids.numel(),
@@ -450,25 +475,17 @@ class _TpStage1AgSlot:
             source_count=self.world,
             chunks_per_source=self.config.chunks_per_source,
         )
-        # Preserve the expert-major order produced by the ordinary MoE sort.
-        # Global arrival-stage bucketing destroys weight locality and adds
-        # roughly 0.38 ms to all-ready G1 on the DSV4 TP8 shape.  Per-tile
-        # ready masks still enforce the actual communication dependency.
-        tile_schedule = torch.arange(
-            tile_source_masks.numel(),
-            dtype=torch.int32,
-            device=tile_source_masks.device,
-        )
-        plan = Stage1ReadyPlan(
+        if tile_source_masks.numel() != self.tile_claimed.shape[0]:
+            raise ValueError("sorting tile capacity changed after workspace allocation")
+        plan = Stage1ReadyPlanV2(
             ready=self.ready,
             tile_source_masks=tile_source_masks,
-            tile_schedule=tile_schedule,
-            work_queue=self.work_queue,
+            expert_cursor=self.expert_cursor,
+            completed_tiles=self.completed_tiles,
+            tile_claimed=self.tile_claimed,
             source_count=self.world,
             chunks_per_source=self.config.chunks_per_source,
             queue_workers=self.config.queue_workers,
-            stage_counts=(),
-            stage_masks=(),
         )
         if not getattr(self, "_lifecycle_completed_inline", False):
             current_stream = torch.cuda.current_stream(self.device)
@@ -531,7 +548,7 @@ class TpStage1AgBackend:
         communicator = group.device_communicator
         self.ca_comm = communicator.ca_comm if communicator is not None else None
         if self.ca_comm is None or self.ca_comm.disabled:
-            raise RuntimeError("TP_AG_READY_V1 requires the custom-AR IPC communicator")
+            raise RuntimeError("TP_AG_READY_V2 requires the custom-AR IPC communicator")
         self.rank_bdfs = gather_rank_bdfs(group.device_group, self.world)
         self.source_order = tuple(
             (self.rank + offset) % self.world for offset in range(1, self.world)
@@ -574,12 +591,12 @@ class TpStage1AgBackend:
         from aiter.fused_moe import _flydsl_stage1_wrapper
 
         if metadata.run_1stage or metadata.stage2 is None:
-            raise ValueError("TP_AG_READY_V1 requires a two-stage MoE configuration")
+            raise ValueError("TP_AG_READY_V2 requires a two-stage MoE configuration")
         return replace(
             metadata,
             stage1=functools.partial(
                 _flydsl_stage1_wrapper,
-                kernelName=TP_AG_READY_V1_KID,
+                kernelName=TP_AG_READY_V2_KID,
                 activation=activation,
                 inter_dim_pad=intermediate_pad,
                 model_dim_pad=hidden_pad,
@@ -614,20 +631,20 @@ class TpStage1AgBackend:
         _transport_mode: str = "overlap",
     ) -> torch.Tensor:
         if quant_type != QuantType.per_1x32 or w1.dtype != dtypes.fp4x2:
-            raise TypeError("TP_AG_READY_V1 requires MXFP8 activation/MXFP4 weight")
+            raise TypeError("TP_AG_READY_V2 requires MXFP8 activation/MXFP4 weight")
         if gate_mode != "interleave":
-            raise ValueError("TP_AG_READY_V1 requires interleaved gate/up weights")
+            raise ValueError("TP_AG_READY_V2 requires interleaved gate/up weights")
         if not self._reported_active:
             if self.rank == 0:
                 logger.info(
-                    "Using TP_AG_READY_V1 for DP MoE: world=%d, H=%d, E=%d, "
+                    "Using TP_AG_READY_V2 for DP MoE: world=%d, H=%d, E=%d, "
                     "topk=%d, chunks/source=%d, KID=%s",
                     self.world,
                     self.config.hidden,
                     self.config.experts,
                     self.config.topk,
                     self.config.chunks_per_source,
-                    TP_AG_READY_V1_KID,
+                    TP_AG_READY_V2_KID,
                 )
             self._reported_active = True
         if _transport_mode not in ("overlap", "serial", "all_ready"):
@@ -718,7 +735,8 @@ atexit.register(close_tp_stage1_ag_backends)
 
 __all__ = [
     "TP_AG_READY_V1_KID",
-    "TP_AG_READY_V1_MIN_GLOBAL_TOKENS",
+    "TP_AG_READY_V2_KID",
+    "TP_AG_READY_V2_MIN_GLOBAL_TOKENS",
     "TpStage1AgBackend",
     "TpStage1AgConfig",
     "build_tile_ready_stage_schedule",

@@ -489,12 +489,8 @@ class NativeStagedSubmit:
             common_available &= transport.available_masks[source]
             used_engines |= transport.engines[source]
         independent_engines = common_available & ~used_engines
-        publish_engine = (
-            independent_engines & -independent_engines
-            if source_group_split
-            else 0
-        )
-        if source_group_split and not publish_engine:
+        publish_engine = independent_engines & -independent_engines
+        if not publish_engine:
             raise RuntimeError("no independent SDMA engine for ready publication")
         producer_signals = (ctypes.c_uint64 * source_count)(
             *(signal.handle for signal in transport.producer_signals)

@@ -71,6 +71,7 @@ def compile_mixed_moe_gemm1(
     source_ready_queue_eligible: bool = False,
     source_ready_queue_stage_counts: tuple[int, ...] = (),
     source_ready_queue_stage_masks: tuple[int, ...] = (),
+    source_ready_queue_mode: str = "default",
 ):
     """Compile an ordinary stage1 MoE kernel."""
     return compile_mixed_moe_gemm1_common(
@@ -116,6 +117,7 @@ def compile_mixed_moe_gemm1(
         source_ready_queue_eligible=source_ready_queue_eligible,
         source_ready_queue_stage_counts=source_ready_queue_stage_counts,
         source_ready_queue_stage_masks=source_ready_queue_stage_masks,
+        source_ready_queue_mode=source_ready_queue_mode,
     )
 
 

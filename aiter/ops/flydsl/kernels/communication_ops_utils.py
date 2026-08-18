@@ -26,6 +26,7 @@ __all__ = [
     "atomic_add_agent",
     "atomic_add_global_at",
     "atomic_add_system",
+    "atomic_compare_exchange_agent",
     "fence_acquire",
     "fence_agent_acquire",
     "fence_agent_release",
@@ -166,6 +167,30 @@ def atomic_add_agent(addr_i64, val):
 def atomic_add_system(addr_i64, val):
     """System-scope monotonic global fetch-and-add."""
     return atomic_add_global_at(addr_i64, val)
+
+
+def atomic_compare_exchange_agent(addr_i64, expected, desired):
+    """Agent-scope monotonic i32 compare-and-exchange.
+
+    Returns ``(old_value, exchanged)``.  The caller uses the success bit to
+    guarantee that a ready tile is claimed by exactly one workgroup.
+    """
+
+    ptr = _to_ptr_global(addr_i64)
+    i32 = ir.IntegerType.get_signless(32)
+    i1 = ir.IntegerType.get_signless(1)
+    result = _llvm_d.AtomicCmpXchgOp(
+        ptr,
+        arith.unwrap(expected),
+        arith.unwrap(desired),
+        _llvm_d.AtomicOrdering.monotonic,
+        _llvm_d.AtomicOrdering.monotonic,
+        syncscope=fx.rocdl.SyncScope.Agent,
+        alignment=4,
+    ).res
+    old_value = _llvm_d.ExtractValueOp(i32, result, [0]).res
+    exchanged = _llvm_d.ExtractValueOp(i1, result, [1]).res
+    return old_value, exchanged
 
 
 @dataclass

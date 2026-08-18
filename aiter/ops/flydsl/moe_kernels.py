@@ -10,7 +10,7 @@ import re
 import torch
 
 from aiter.ops.flydsl.kernels.tensor_shim import ptr_arg
-from aiter.ops.flydsl.moe_stage1_ready import Stage1ReadyPlan
+from aiter.ops.flydsl.moe_stage1_ready import Stage1ReadyPlan, Stage1ReadyPlanV2
 
 _KERNEL_PARAMS: dict[str, dict] = {}
 
@@ -564,6 +564,13 @@ def _register_all_configs():
         "xcd_swizzle": 0,
         "k_wave": 1,
     }
+    _KERNEL_PARAMS[
+        "flydsl_moe1_afp8_wfp4_bf16_t64x384x256_tpag_v2"
+    ] = dict(
+        _KERNEL_PARAMS[
+            "flydsl_moe1_afp8_wfp4_bf16_t64x384x256_tpag_v1"
+        ]
+    )
 
 
 _register_all_configs()
@@ -611,6 +618,7 @@ def compile_flydsl_moe_stage1(
     source_ready_queue_eligible: bool = False,
     source_ready_queue_stage_counts: tuple[int, ...] = (),
     source_ready_queue_stage_masks: tuple[int, ...] = (),
+    source_ready_queue_mode: str = "default",
 ):
     """Compile stage1 kernel (cached via underlying lru_cache)."""
     # a16w4 (bf16 A x fp4 W) SiTUv2: build the ported gemm1 (moe_2stage_a16wmix),
@@ -683,6 +691,7 @@ def compile_flydsl_moe_stage1(
             source_ready_queue_eligible=source_ready_queue_eligible,
             source_ready_queue_stage_counts=source_ready_queue_stage_counts,
             source_ready_queue_stage_masks=source_ready_queue_stage_masks,
+            source_ready_queue_mode=source_ready_queue_mode,
         )
     elif a_dtype == "bf16" and b_dtype == "int4":
         # a16wi4: bf16 activations, int4 weights with groupwise scale
@@ -1487,6 +1496,7 @@ def _flydsl_moe_stage1_impl(
     source_ready_queue_eligible: bool = False,
     source_ready_queue_stage_counts: tuple[int, ...] = (),
     source_ready_queue_stage_masks: tuple[int, ...] = (),
+    source_ready_queue_mode: str = "default",
     _compile_kernel=compile_flydsl_moe_stage1,
     _build_mx_args=_s1_args_fp4,
 ):
@@ -1551,6 +1561,10 @@ def _flydsl_moe_stage1_impl(
             "provided together"
         )
     if source_ready is not None:
+        if source_ready_queue_mode not in ("default", "expert_eligible_v2"):
+            raise ValueError(
+                f"unsupported source-ready queue mode: {source_ready_queue_mode}"
+            )
         if a_dtype != "fp8" or b_dtype != "fp4":
             raise ValueError("source-ready wait currently supports only A8W4 stage1")
         if (
@@ -1629,6 +1643,12 @@ def _flydsl_moe_stage1_impl(
                 raise ValueError(
                     "ready-eligible stage counts must be positive and sum to "
                     "source_work_count"
+                )
+            if source_ready_queue_mode == "expert_eligible_v2" and (
+                source_ready_queue_eligible or source_work_count <= 0
+            ):
+                raise ValueError(
+                    "expert eligible V2 requires a positive non-staged work queue"
                 )
         elif source_work_queue is not None:
             raise ValueError("source_work_queue requires queue workers")
@@ -1886,7 +1906,15 @@ def _flydsl_moe_stage1_impl(
                 for count in source_ready_queue_stage_counts
             )
             if source_ready_queue_eligible
-            else (_grid_y + source_ready_queue_workers - 1)
+            else (
+                (
+                    source_work_count
+                    if source_ready_queue_mode == "expert_eligible_v2"
+                    else _grid_y
+                )
+                + source_ready_queue_workers
+                - 1
+            )
             // source_ready_queue_workers
         )
         compile_kwargs.update(
@@ -1895,6 +1923,7 @@ def _flydsl_moe_stage1_impl(
             source_ready_queue_eligible=source_ready_queue_eligible,
             source_ready_queue_stage_counts=source_ready_queue_stage_counts,
             source_ready_queue_stage_masks=source_ready_queue_stage_masks,
+            source_ready_queue_mode=source_ready_queue_mode,
         )
     # The injected FHMoE compiler does not implement the v2 sorted-row layout.
     if _v2_output_layout:
@@ -2074,7 +2103,7 @@ def flydsl_moe_stage1(
     swiglu_limit: float | None = None,
     k_wave: int = 1,
     v2_output_layout: bool = False,
-    ready_plan: Stage1ReadyPlan | None = None,
+    ready_plan: Stage1ReadyPlan | Stage1ReadyPlanV2 | None = None,
     source_ready: torch.Tensor | None = None,
     tile_source_masks: torch.Tensor | None = None,
     tile_schedule: torch.Tensor | None = None,
@@ -2093,6 +2122,7 @@ def flydsl_moe_stage1(
     source_ready_queue_eligible: bool = False,
     source_ready_queue_stage_counts: tuple[int, ...] = (),
     source_ready_queue_stage_masks: tuple[int, ...] = (),
+    source_ready_queue_mode: str = "default",
 ):
     """Fused gate+up GEMM (MOE stage1).
 
@@ -2135,6 +2165,7 @@ def flydsl_moe_stage1(
                 source_ready_queue_eligible,
                 bool(source_ready_queue_stage_counts),
                 bool(source_ready_queue_stage_masks),
+                source_ready_queue_mode != "default",
             )
         )
         if legacy_ready_args_configured:
@@ -2162,6 +2193,7 @@ def flydsl_moe_stage1(
             "source_ready_queue_eligible": source_ready_queue_eligible,
             "source_ready_queue_stage_counts": source_ready_queue_stage_counts,
             "source_ready_queue_stage_masks": source_ready_queue_stage_masks,
+            "source_ready_queue_mode": source_ready_queue_mode,
         }
     return _flydsl_moe_stage1_impl(
         a=a,

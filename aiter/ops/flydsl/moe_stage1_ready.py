@@ -145,6 +145,110 @@ class Stage1ReadyPlan:
 
 
 @dataclass(frozen=True, eq=False)
+class Stage1ReadyPlanV2:
+    """Expert-major cyclic eligible queue for ``TP_AG_READY_V2``.
+
+    Queue tensors are contiguous views into one packed int32 allocation in the
+    order ``cursor[P] / completed[P] / claimed[T,P]``. ``P`` is the Stage1
+    N-grid size and ``T`` is the expert-major tile capacity.  Cursors preserve
+    the ordinary fast tile order; claim flags let workers skip unavailable
+    tiles and safely revisit them after more communication becomes ready.
+    """
+
+    ready: torch.Tensor
+    tile_source_masks: torch.Tensor
+    expert_cursor: torch.Tensor
+    completed_tiles: torch.Tensor
+    tile_claimed: torch.Tensor
+    source_count: int
+    chunks_per_source: int
+    queue_workers: int
+
+    def __post_init__(self) -> None:
+        tensors = {
+            "ready": self.ready,
+            "tile_source_masks": self.tile_source_masks,
+            "expert_cursor": self.expert_cursor,
+            "completed_tiles": self.completed_tiles,
+            "tile_claimed": self.tile_claimed,
+        }
+        for name, tensor in tensors.items():
+            _require_int32_contiguous(name, tensor)
+        device = self.ready.device
+        if any(tensor.device != device for tensor in tensors.values()):
+            raise ValueError("all TP_AG_READY_V2 tensors must share one device")
+        if self.ready.numel() != 1:
+            raise ValueError("ready must contain exactly one int32 bitmask")
+        if self.tile_source_masks.numel() == 0:
+            raise ValueError("tile_source_masks must not be empty")
+        partitions = self.expert_cursor.numel()
+        if partitions <= 0:
+            raise ValueError("expert queue must contain at least one N partition")
+        if self.completed_tiles.numel() != partitions:
+            raise ValueError("cursor/completed must contain one value per N partition")
+        if self.tile_claimed.shape != (
+            self.tile_source_masks.numel(),
+            partitions,
+        ):
+            raise ValueError("tile_claimed must have shape [tile capacity, N partitions]")
+        if self.source_count <= 1 or self.chunks_per_source <= 0:
+            raise ValueError("invalid TP_AG_READY_V2 source geometry")
+        if self.dependency_count > 32:
+            raise ValueError("TP_AG_READY_V2 dependencies must fit one int32 mask")
+        if self.queue_workers <= 0:
+            raise ValueError("queue_workers must be positive")
+
+        base = self.expert_cursor.data_ptr()
+        expected_ptrs = (
+            base + partitions * 4,
+            base + 2 * partitions * 4,
+        )
+        actual_ptrs = (
+            self.completed_tiles.data_ptr(),
+            self.tile_claimed.data_ptr(),
+        )
+        if actual_ptrs != expected_ptrs:
+            raise ValueError("TP_AG_READY_V2 queue views must use the packed ABI")
+
+    @property
+    def dependency_count(self) -> int:
+        return self.source_count * self.chunks_per_source
+
+    @property
+    def n_partitions(self) -> int:
+        return self.expert_cursor.numel()
+
+    @property
+    def mode(self) -> str:
+        return "tp_ag_ready_v2_expert_eligible"
+
+    def as_flydsl_kwargs(self) -> dict[str, Any]:
+        return {
+            "source_ready": self.ready,
+            "tile_source_masks": self.tile_source_masks,
+            # The V2 specialization consumes claimed tile IDs directly.  This
+            # required legacy pointer is never loaded by the kernel.
+            "tile_schedule": self.tile_source_masks,
+            "source_work_queue": self.expert_cursor,
+            "source_count": self.dependency_count,
+            "source_ready_chunk_major_a": True,
+            "source_ready_chunk_major_scale": True,
+            "source_ready_source_count": self.source_count,
+            "source_ready_chunks_per_source": self.chunks_per_source,
+            "source_ready_k_batch_wait": False,
+            "source_ready_k_major_a": False,
+            "source_ready_k_chunks": 0,
+            "source_ready_k_sources": 1,
+            "source_work_count": self.tile_source_masks.numel(),
+            "source_ready_queue_workers": self.queue_workers,
+            "source_ready_queue_eligible": False,
+            "source_ready_queue_stage_counts": (),
+            "source_ready_queue_stage_masks": (),
+            "source_ready_queue_mode": "expert_eligible_v2",
+        }
+
+
+@dataclass(frozen=True, eq=False)
 class PreparedStage1Input:
     """Prequantized Stage1 payload with physical load-row metadata.
 
@@ -155,7 +259,7 @@ class PreparedStage1Input:
     values: torch.Tensor
     scales: torch.Tensor
     load_sorted_ids: torch.Tensor
-    ready_plan: Stage1ReadyPlan | None = None
+    ready_plan: Stage1ReadyPlan | Stage1ReadyPlanV2 | None = None
 
     def __post_init__(self) -> None:
         if self.values.ndim != 2:
@@ -179,4 +283,4 @@ class PreparedStage1Input:
             )
 
 
-__all__ = ["PreparedStage1Input", "Stage1ReadyPlan"]
+__all__ = ["PreparedStage1Input", "Stage1ReadyPlan", "Stage1ReadyPlanV2"]

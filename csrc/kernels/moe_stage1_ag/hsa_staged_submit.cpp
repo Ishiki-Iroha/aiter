@@ -5,6 +5,7 @@
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <thread>
@@ -31,7 +32,8 @@ struct StagedSubmitContext
     hsa_signal_t final_signal;
     std::vector<hsa_signal_t> producer_signals;
     int local_rank;
-    int source_group_split = 0;
+    int source_group_size = 0;
+    int group_count = 0;
     uint32_t publish_engine = 0;
     int64_t generation = 0;
     int status = 0;
@@ -59,7 +61,7 @@ extern "C" void* hsa_staged_submit_create(
     const size_t* bytes_per_source,
     uint64_t ready_ptr,
     uint64_t ready_values_ptr,
-    int source_group_split,
+    int source_group_size,
     uint32_t publish_engine,
     const uint64_t* chunk_signal_handles,
     uint64_t final_signal_handle,
@@ -88,7 +90,10 @@ extern "C" void* hsa_staged_submit_create(
         bytes_per_source, bytes_per_source + payload_count);
     context->ready_ptr = ready_ptr;
     context->ready_values_ptr = ready_values_ptr;
-    context->source_group_split = source_group_split;
+    context->source_group_size = source_group_size;
+    context->group_count = source_group_size > 0
+        ? (remote_source_count + source_group_size - 1) / source_group_size
+        : 0;
     context->publish_engine = publish_engine;
     context->chunk_signals.reserve(chunks);
     for(int chunk = 0; chunk < chunks; ++chunk)
@@ -96,15 +101,15 @@ extern "C" void* hsa_staged_submit_create(
             hsa_signal_t{chunk_signal_handles[chunk]});
     context->final_signal = hsa_signal_t{final_signal_handle};
     context->local_rank = local_rank;
-    if(source_group_split > 0)
+    if(source_group_size > 0)
     {
-        if(source_group_split >= remote_source_count || publish_engine == 0)
+        if(source_group_size > remote_source_count || publish_engine == 0)
         {
             delete context;
             return nullptr;
         }
-        context->group_signals.reserve(chunks * 2);
-        for(int index = 0; index < chunks * 2; ++index)
+        context->group_signals.reserve(chunks * context->group_count);
+        for(int index = 0; index < chunks * context->group_count; ++index)
         {
             hsa_signal_t signal{};
             if(hsa_signal_create(0, 0, nullptr, &signal) != HSA_STATUS_SUCCESS)
@@ -133,9 +138,10 @@ extern "C" void hsa_staged_submit_callback(void* data)
     if(context == nullptr)
         return;
     context->status = 0;
-    const bool grouped = context->source_group_split > 0;
+    const bool grouped = context->source_group_size > 0;
     hsa_signal_store_relaxed(
-        context->final_signal, context->chunks * (grouped ? 2 : 1));
+        context->final_signal,
+        context->chunks * (grouped ? context->group_count : 1));
     const int completion_count =
         static_cast<int>(context->sources.size()) * context->payload_count;
     for(const hsa_signal_t signal : context->chunk_signals)
@@ -144,13 +150,17 @@ extern "C" void hsa_staged_submit_callback(void* data)
     {
         for(int chunk = 0; chunk < context->chunks; ++chunk)
         {
-            hsa_signal_store_relaxed(
-                context->group_signals[chunk * 2],
-                context->source_group_split * context->payload_count);
-            hsa_signal_store_relaxed(
-                context->group_signals[chunk * 2 + 1],
-                (static_cast<int>(context->sources.size()) -
-                 context->source_group_split) * context->payload_count);
+            for(int group = 0; group < context->group_count; ++group)
+            {
+                const int group_begin = group * context->source_group_size;
+                const int group_sources = std::min(
+                    context->source_group_size,
+                    static_cast<int>(context->sources.size()) - group_begin);
+                hsa_signal_store_relaxed(
+                    context->group_signals[
+                        chunk * context->group_count + group],
+                    group_sources * context->payload_count);
+            }
         }
     }
 
@@ -172,8 +182,8 @@ extern "C" void hsa_staged_submit_callback(void* data)
             if(!grouped)
                 return chunk_signal;
             return context->group_signals[
-                chunk * 2 +
-                (source_index < context->source_group_split ? 0 : 1)];
+                chunk * context->group_count +
+                source_index / context->source_group_size];
         };
         auto submit_source = [&](int source, hsa_signal_t completion) {
             for(int payload = 0; payload < context->payload_count; ++payload)
@@ -249,8 +259,33 @@ extern "C" void hsa_staged_submit_callback(void* data)
         }
         if(grouped)
         {
-            const hsa_signal_t first_dependency =
-                context->group_signals[chunk * 2];
+            for(int group = 0; group < context->group_count; ++group)
+            {
+                const hsa_signal_t dependency = context->group_signals[
+                    chunk * context->group_count + group];
+                const int ready_index = chunk * context->group_count + group;
+                record_status(
+                    context,
+                    hsa_amd_memory_async_copy_on_engine(
+                        reinterpret_cast<void*>(context->ready_ptr),
+                        context->local_agent,
+                        reinterpret_cast<const void*>(
+                            context->ready_values_ptr +
+                            static_cast<uint64_t>(ready_index) *
+                                sizeof(int32_t)),
+                        context->local_agent,
+                        sizeof(int32_t),
+                        1,
+                        &dependency,
+                        context->final_signal,
+                        static_cast<hsa_amd_sdma_engine_id_t>(
+                            context->publish_engine),
+                        true));
+            }
+        }
+        else
+        {
+            const int publish_source = context->sources.front();
             record_status(
                 context,
                 hsa_amd_memory_async_copy_on_engine(
@@ -258,40 +293,18 @@ extern "C" void hsa_staged_submit_callback(void* data)
                     context->local_agent,
                     reinterpret_cast<const void*>(
                         context->ready_values_ptr +
-                        static_cast<uint64_t>(chunk * 2) * sizeof(int32_t)),
+                        static_cast<uint64_t>(chunk) * sizeof(int32_t)),
                     context->local_agent,
                     sizeof(int32_t),
                     1,
-                    &first_dependency,
+                    &chunk_signal,
                     context->final_signal,
                     static_cast<hsa_amd_sdma_engine_id_t>(
-                        context->publish_engine),
+                        context->engines[publish_source]),
                     true));
         }
         if(context->status != 0)
             return;
-        const hsa_signal_t dependency = grouped
-            ? context->group_signals[chunk * 2 + 1]
-            : chunk_signal;
-        const int publish_source = context->sources.front();
-        const int ready_index = grouped ? chunk * 2 + 1 : chunk;
-        record_status(
-            context,
-            hsa_amd_memory_async_copy_on_engine(
-                reinterpret_cast<void*>(context->ready_ptr),
-                context->local_agent,
-                reinterpret_cast<const void*>(
-                    context->ready_values_ptr +
-                    static_cast<uint64_t>(ready_index) * sizeof(int32_t)),
-                context->local_agent,
-                sizeof(int32_t),
-                1,
-                &dependency,
-                context->final_signal,
-                static_cast<hsa_amd_sdma_engine_id_t>(
-                    grouped ? context->publish_engine
-                            : context->engines[publish_source]),
-                true));
     }
 }
 
