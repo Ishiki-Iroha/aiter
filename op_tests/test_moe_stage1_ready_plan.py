@@ -43,7 +43,7 @@ def _dummy_stage1_args():
 def test_stage1_ready_plan_maps_to_existing_kernel_abi():
     plan = _make_plan()
 
-    assert plan.mode == "tp_ag_ready_v1"
+    assert plan.mode == "tp_ag_ready_v1_static"
     assert plan.dependency_count == 4
     assert plan.source_work_count == 8
     mapped = plan.as_flydsl_kwargs()
@@ -77,7 +77,10 @@ def test_stage1_ready_plan_maps_to_existing_kernel_abi():
     ("overrides", "message"),
     [
         ({"chunks_per_source": 17}, "fit in one int32 mask"),
-        ({"stage_counts": (8,)}, "at least two ready stages"),
+        (
+            {"stage_counts": (8,), "stage_masks": (0b1111,)},
+            "at least two static ready stages",
+        ),
         ({"stage_masks": (0b0010, 0b0001)}, "cumulative ready sequence"),
         (
             {"tile_schedule": torch.arange(7, dtype=torch.int32)},
@@ -103,6 +106,19 @@ def test_prepared_stage1_input_keeps_physical_load_ids_separate():
     assert prepared.load_sorted_ids is physical_load_ids
     assert not torch.equal(prepared.load_sorted_ids, plan.tile_schedule)
     assert prepared.ready_plan is plan
+
+
+def test_stage1_ready_plan_supports_dynamic_device_schedule():
+    plan = _make_plan(stage_counts=(), stage_masks=())
+
+    assert plan.mode == "tp_ag_ready_v1_dynamic"
+    assert plan.source_work_count == 0
+    assert plan.queue_eligible is False
+    mapped = plan.as_flydsl_kwargs()
+    assert mapped["source_ready_queue_eligible"] is False
+    assert mapped["source_work_count"] == 0
+    assert mapped["source_ready_queue_stage_counts"] == ()
+    assert mapped["source_ready_queue_stage_masks"] == ()
 
 
 def test_flydsl_stage1_resolves_plan_once_and_preserves_plain_defaults(monkeypatch):

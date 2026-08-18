@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import ctypes.util
+import os
 import statistics
 import time
 
@@ -19,9 +21,9 @@ from aiter.ops.flydsl.kernels.mega_moe.quant import (
 )
 from op_tests.multigpu_tests.bench_flydsl_moe_tp_gemm1_ag import (
     all_gather,
+    build_tile_ready_stage_schedule,
     build_tile_source_masks,
     build_tile_source_masks_fused,
-    build_tile_ready_stage_schedule,
     build_tile_source_schedule,
     capture_graph,
     cleanup_distributed,
@@ -33,8 +35,8 @@ from op_tests.multigpu_tests.bench_flydsl_moe_tp_gemm1_ag import (
     read_rank_data_ptrs,
     reorder_metadata_by_ready_stage,
     run_stage1_compute,
-    signed_i32,
     setup_distributed,
+    signed_i32,
 )
 
 
@@ -59,7 +61,7 @@ class NativeStagedSubmit:
     def __init__(
         self,
         library_path: str,
-        transport: "HsaPeerCopy",
+        transport: HsaPeerCopy,
         chunk_peer_ptrs=None,
         ready_values=None,
         source_group_split: int = 0,
@@ -213,7 +215,18 @@ class HsaPeerCopy:
         peer_copies: tuple[tuple[tuple[int, ...], int, int], ...],
         source_order: tuple[int, ...],
     ):
-        self.lib = ctypes.CDLL("libhsa-runtime64.so")
+        hsa_library = ctypes.util.find_library("hsa-runtime64")
+        if not hsa_library:
+            for candidate in (
+                "/opt/rocm/lib/libhsa-runtime64.so.1",
+                "/usr/lib/x86_64-linux-gnu/libhsa-runtime64.so.1",
+            ):
+                if os.path.exists(candidate):
+                    hsa_library = candidate
+                    break
+        if not hsa_library:
+            raise RuntimeError("ROCr HSA runtime was not found")
+        self.lib = ctypes.CDLL(hsa_library)
         self._configure_abi()
         self._check(self.lib.hsa_init(), "hsa_init")
         self.initialized = True

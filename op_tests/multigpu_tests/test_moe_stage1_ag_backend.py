@@ -1,0 +1,724 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+"""End-to-end TP8 validation for the production Stage1 AG backend.
+
+Run with::
+
+    torchrun --standalone --nproc_per_node=8 \
+      op_tests/multigpu_tests/test_moe_stage1_ag_backend.py
+
+The reference path gathers BF16 activations and route metadata before the
+ordinary two-stage MoE.  The candidate path gathers compact route metadata and
+lets :class:`TpStage1AgBackend` overlap a quantized HSA payload AllGather with
+the ready-aware Stage1 kernel.  Both paths reuse the ordinary Stage2 contract.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import os
+import statistics
+
+import torch
+import torch.distributed as dist
+
+from aiter import ActivationType, QuantType, dtypes
+from aiter.dist.communication_op import tensor_model_parallel_all_gather
+from aiter.dist.parallel_state import (
+    ensure_model_parallel_initialized,
+    get_dcp_group,
+    get_dp_group,
+    get_ep_group,
+    get_pcp_group,
+    get_pp_group,
+    get_tp_group,
+    init_distributed_environment,
+    set_custom_all_reduce,
+)
+from aiter.fused_moe import _fused_moe_impl
+from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
+from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe_stage1_ag import (
+    TpStage1AgConfig,
+    close_tp_stage1_ag_backends,
+    get_tp_stage1_ag_backend,
+)
+from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
+
+
+def setup_distributed(expected_world: int):
+    rank = int(os.environ["RANK"])
+    world = int(os.environ["WORLD_SIZE"])
+    local_rank = int(os.environ.get("LOCAL_RANK", rank))
+    if world != expected_world:
+        raise ValueError(f"this test requires {expected_world} ranks, got {world}")
+    torch.cuda.set_device(local_rank)
+    device = torch.device("cuda", local_rank)
+    set_custom_all_reduce(True)
+    init_distributed_environment(
+        world_size=world,
+        rank=rank,
+        local_rank=local_rank,
+        distributed_init_method="env://",
+        backend="nccl",
+    )
+    ensure_model_parallel_initialized(world, 1)
+    group = get_tp_group()
+    dist.all_reduce(
+        torch.zeros(1, dtype=torch.int32, device=device),
+        group=group.device_group,
+    )
+    torch.cuda.synchronize(device)
+    return rank, world, device, group
+
+
+def cleanup_distributed() -> None:
+    close_tp_stage1_ag_backends()
+    for get_group in (
+        get_tp_group,
+        get_pcp_group,
+        get_pp_group,
+        get_dp_group,
+        get_ep_group,
+        get_dcp_group,
+    ):
+        group = get_group()
+        communicator = group.device_communicator
+        if communicator is not None:
+            communicator.destroy()
+            group.device_communicator = None
+        group.mq_broadcaster = None
+    dist.destroy_process_group()
+
+
+def barrier(group) -> None:
+    torch.cuda.synchronize()
+    dist.barrier(group=group.device_group)
+
+
+def all_gather(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor_model_parallel_all_gather(tensor, use_custom=False, dim=0)
+
+
+def make_inputs(args, rank: int, device: torch.device):
+    generator = torch.Generator(device=device).manual_seed(args.seed + rank * 1009)
+    local_tokens = args.local_tokens - rank * args.rank_token_step
+    if args.zero_last_rank and rank == args.world - 1:
+        local_tokens = 0
+    if local_tokens < 0:
+        raise ValueError("--rank-token-step leaves a rank with negative tokens")
+    hidden = torch.randn(
+        (local_tokens, args.hidden),
+        dtype=torch.bfloat16,
+        device=device,
+        generator=generator,
+    ).mul_(0.25)
+    token = torch.arange(
+        local_tokens, dtype=torch.int32, device=device
+    )[:, None]
+    slot = torch.arange(args.topk, dtype=torch.int32, device=device)[None, :]
+    topk_ids = (token * 17 + slot * 29 + rank * 37) % args.experts
+    logits = torch.randn(
+        (local_tokens, args.topk),
+        dtype=torch.float32,
+        device=device,
+        generator=generator,
+    )
+    topk_weights = logits.softmax(dim=-1)
+    return hidden.contiguous(), topk_weights.contiguous(), topk_ids.contiguous()
+
+
+def make_weights(args, device: torch.device):
+    # A small e8m0 scale keeps the deterministic packed-FP4 operands finite
+    # without allocating multi-GB BF16 staging weights on every rank.
+    scale = 112
+    w1_nibble = (
+        torch.arange(2 * args.inter, dtype=torch.uint8, device=device) % 6 + 1
+    )
+    w1_packed = (w1_nibble | (w1_nibble << 4)).view(1, -1, 1)
+    w1_q = (
+        w1_packed.expand(args.experts, -1, args.hidden // 2)
+        .contiguous()
+        .view(dtypes.fp4x2)
+    )
+    w1_scale = torch.full(
+        (args.experts * 2 * args.inter, args.hidden // 32),
+        scale,
+        dtype=torch.uint8,
+        device=device,
+    )
+    w2_nibble = (
+        torch.arange(args.inter // 2, dtype=torch.uint8, device=device) % 6 + 1
+    )
+    w2_packed = (w2_nibble | (w2_nibble << 4)).view(1, 1, -1)
+    w2_q = (
+        w2_packed.expand(args.experts, args.hidden, -1)
+        .contiguous()
+        .view(dtypes.fp4x2)
+    )
+    w2_scale = torch.full(
+        (args.experts * args.hidden, args.inter // 32),
+        scale,
+        dtype=torch.uint8,
+        device=device,
+    )
+    return (
+        moe_shuffle_weight(
+            w1_q,
+            args.experts,
+            is_guinterleave=True,
+            gate_up=True,
+        ).contiguous(),
+        moe_shuffle_scale(
+            w1_scale,
+            args.experts,
+            is_guinterleave=True,
+            gate_up=True,
+        ).contiguous(),
+        moe_shuffle_weight(
+            w2_q,
+            args.experts,
+            is_guinterleave=False,
+            gate_up=False,
+        ).contiguous(),
+        moe_shuffle_scale(
+            w2_scale,
+            args.experts,
+            is_guinterleave=False,
+            gate_up=False,
+        ).contiguous(),
+    )
+
+
+def pad_local_inputs(hidden, topk_weights, topk_ids, padded_rows):
+    if hidden.shape[0] == padded_rows:
+        return hidden, topk_weights, topk_ids
+    hidden_padded = hidden.new_empty((padded_rows, hidden.shape[1]))
+    weights_padded = topk_weights.new_zeros((padded_rows, topk_weights.shape[1]))
+    ids_padded = topk_ids.new_zeros((padded_rows, topk_ids.shape[1]))
+    hidden_padded[: hidden.shape[0]].copy_(hidden)
+    if hidden.shape[0]:
+        hidden_padded[hidden.shape[0] :].copy_(
+            hidden[:1].expand(padded_rows - hidden.shape[0], -1)
+        )
+    else:
+        hidden_padded.fill_(1.0)
+    weights_padded[: topk_weights.shape[0]].copy_(topk_weights)
+    ids_padded[: topk_ids.shape[0]].copy_(topk_ids)
+    return hidden_padded, weights_padded, ids_padded
+
+
+def reference_call(
+    hidden,
+    topk_weights,
+    topk_ids,
+    weights,
+    padded_rows,
+    capture_calls=None,
+):
+    w1, w1_scale, w2, w2_scale = weights
+    hidden, topk_weights, topk_ids = pad_local_inputs(
+        hidden, topk_weights, topk_ids, padded_rows
+    )
+    global_hidden = all_gather(hidden)
+    global_weights = all_gather(topk_weights)
+    global_ids = all_gather(topk_ids)
+    fused_moe_module = importlib.import_module("aiter.fused_moe")
+    fused_moe_module.kernel_bench_callable = capture_calls
+    try:
+        return _fused_moe_impl(
+            hidden_states=global_hidden,
+            w1=w1,
+            w2=w2,
+            topk_weight=global_weights,
+            topk_ids=global_ids,
+            activation=ActivationType.Silu,
+            quant_type=QuantType.per_1x32,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            dtype=torch.bfloat16,
+            gate_mode=GateMode.INTERLEAVE.value,
+        )
+    finally:
+        fused_moe_module.kernel_bench_callable = None
+
+
+def candidate_call(
+    backend,
+    hidden,
+    topk_weights,
+    topk_ids,
+    weights,
+    sizes,
+    capture_calls=None,
+    transport_mode="overlap",
+):
+    w1, w1_scale, w2, w2_scale = weights
+    fused_moe_module = importlib.import_module("aiter.fused_moe")
+    fused_moe_module.kernel_bench_callable = capture_calls
+    try:
+        return backend.apply(
+            hidden,
+            topk_weights,
+            topk_ids,
+            w1,
+            w2,
+            sizes=sizes,
+            activation=ActivationType.Silu,
+            quant_type=QuantType.per_1x32,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            hidden_pad=0,
+            intermediate_pad=0,
+            swiglu_limit=None,
+            gate_mode=GateMode.INTERLEAVE.value,
+            _transport_mode=transport_mode,
+        )
+    finally:
+        fused_moe_module.kernel_bench_callable = None
+
+
+def time_call(fn, group, warmup: int, iterations: int) -> float:
+    for _ in range(warmup):
+        fn()
+    barrier(group)
+    samples = []
+    for _ in range(iterations):
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        fn()
+        end.record()
+        end.synchronize()
+        sample = torch.tensor(start.elapsed_time(end), device="cuda")
+        dist.all_reduce(sample, op=dist.ReduceOp.MAX, group=group.device_group)
+        samples.append(float(sample.item()))
+    return statistics.median(samples)
+
+
+def compact_logical_rows(
+    output: torch.Tensor, sizes: list[int], padded_rows: int
+) -> torch.Tensor:
+    return torch.cat(
+        [
+            output[source * padded_rows : source * padded_rows + rows]
+            for source, rows in enumerate(sizes)
+        ],
+        dim=0,
+    )
+
+
+def validate_outputs(
+    reference: torch.Tensor,
+    candidate: torch.Tensor,
+    group,
+    *,
+    sizes: list[int],
+    padded_rows: int,
+) -> dict:
+    if reference.shape != candidate.shape:
+        raise AssertionError(
+            f"output shape mismatch: reference={reference.shape}, candidate={candidate.shape}"
+        )
+    # Physical padding rows carry zero route weights but their intermediate
+    # values are deliberately unspecified.  Production reduce-scatter drops
+    # those rows; compare only the same compact logical contract here.
+    reference = compact_logical_rows(reference, sizes, padded_rows)
+    candidate = compact_logical_rows(candidate, sizes, padded_rows)
+    reference_f32 = reference.float()
+    candidate_f32 = candidate.float()
+    reference_finite = torch.isfinite(reference_f32)
+    candidate_finite = torch.isfinite(candidate_f32)
+    if not reference_finite.all() or not candidate_finite.all():
+        diagnostics = torch.tensor(
+            [
+                (~reference_finite).sum(),
+                (~candidate_finite).sum(),
+                reference_f32[reference_finite].abs().max(),
+                candidate_f32[candidate_finite].abs().max(),
+            ],
+            dtype=torch.float64,
+            device=reference.device,
+        )
+        dist.all_reduce(
+            diagnostics, op=dist.ReduceOp.MAX, group=group.device_group
+        )
+        raise AssertionError(
+            "non-finite output in production backend comparison: "
+            f"reference_nonfinite={int(diagnostics[0].item())}, "
+            f"candidate_nonfinite={int(diagnostics[1].item())}, "
+            f"reference_finite_max={diagnostics[2].item()}, "
+            f"candidate_finite_max={diagnostics[3].item()}"
+        )
+    difference = (reference_f32 - candidate_f32).abs()
+    denominator = reference_f32.abs().clamp_min(1e-5)
+    metrics = torch.tensor(
+        [
+            difference.max(),
+            (difference / denominator).max(),
+            difference.mean(),
+            (reference.view(torch.int16) != candidate.view(torch.int16)).sum(),
+        ],
+        dtype=torch.float64,
+        device=reference.device,
+    )
+    dist.all_reduce(metrics[:3], op=dist.ReduceOp.MAX, group=group.device_group)
+    dist.all_reduce(metrics[3:], op=dist.ReduceOp.SUM, group=group.device_group)
+    result = {
+        "max_abs": float(metrics[0].item()),
+        "max_rel": float(metrics[1].item()),
+        "mean_abs_max_rank": float(metrics[2].item()),
+        "bit_mismatches_all_ranks": int(metrics[3].item()),
+    }
+    if result["max_abs"] > 0.02 or result["max_rel"] > 0.08:
+        raise AssertionError(f"production Stage1 AG output mismatch: {result}")
+    return result
+
+
+def validate_workspace(
+    backend, hidden, topk_weights, topk_ids, sizes, group
+) -> dict:
+    padded_rows = backend.padded_rows(hidden.shape[0], sizes)
+    workspace_set = backend._workspaces[padded_rows]
+    slot = workspace_set.slots[(workspace_set.index - 1) % len(workspace_set.slots)]
+    hidden, topk_weights, topk_ids = pad_local_inputs(
+        hidden, topk_weights, topk_ids, padded_rows
+    )
+    local_q, local_scale = per_1x32_mx_quant(hidden, quant_mode="fp8")
+    logical_q = all_gather(local_q.view(torch.uint8)).view(dtypes.fp8)
+    logical_scale = all_gather(local_scale)
+    expected_ids = all_gather(topk_ids)
+    expected_weights = all_gather(topk_weights)
+    chunks = backend.config.chunks_per_source
+    rows_per_chunk = padded_rows // chunks
+    expected_q = (
+        logical_q.view(backend.world, chunks, rows_per_chunk, backend.config.hidden)
+        .permute(1, 0, 2, 3)
+        .reshape_as(slot.values)
+    )
+    expected_scale = (
+        logical_scale.view(
+            backend.world,
+            chunks,
+            rows_per_chunk,
+            backend.config.hidden // 32,
+        )
+        .permute(1, 0, 2, 3)
+        .reshape_as(slot.scales)
+    )
+    metrics = torch.tensor(
+        [
+            (slot.values.view(torch.uint8) != expected_q.view(torch.uint8)).sum(),
+            (slot.scales != expected_scale).sum(),
+            (slot.global_topk_ids != expected_ids).sum(),
+            (
+                slot.global_topk_weights.view(torch.int32)
+                != expected_weights.view(torch.int32)
+            ).sum(),
+            slot.ready[0],
+            slot.native_submit.status(),
+        ],
+        dtype=torch.int64,
+        device=hidden.device,
+    )
+    dist.all_reduce(metrics, op=dist.ReduceOp.MAX, group=group.device_group)
+    result = {
+        "value_byte_mismatches": int(metrics[0].item()),
+        "scale_byte_mismatches": int(metrics[1].item()),
+        "route_id_mismatches": int(metrics[2].item()),
+        "route_weight_bit_mismatches": int(metrics[3].item()),
+        "ready": int(metrics[4].item()),
+        "native_status": int(metrics[5].item()),
+    }
+    if any(result[key] for key in tuple(result)[:4]) or result["native_status"]:
+        raise AssertionError(f"production Stage1 AG workspace mismatch: {result}")
+    if result["ready"] != -1:
+        raise AssertionError(f"production Stage1 AG did not publish full ready: {result}")
+    return result
+
+
+def capture_candidate(fn, group):
+    fn()
+    barrier(group)
+    graph = torch.cuda.CUDAGraph()
+    capture_stream = torch.cuda.Stream()
+    with torch.cuda.graph(graph, stream=capture_stream):
+        captured_output = fn()
+    barrier(group)
+    return graph, captured_output
+
+
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--world", type=int, default=8)
+    parser.add_argument("--local-tokens", type=int, default=256)
+    parser.add_argument(
+        "--rank-token-step",
+        type=int,
+        default=0,
+        help="Subtract this many local tokens per rank to test uneven eager DP.",
+    )
+    parser.add_argument(
+        "--zero-last-rank",
+        action="store_true",
+        help="Give the last rank no local tokens while keeping a production-size bucket.",
+    )
+    parser.add_argument("--hidden", type=int, default=7168)
+    parser.add_argument("--inter", type=int, default=384)
+    parser.add_argument("--experts", type=int, default=384)
+    parser.add_argument("--topk", type=int, default=6)
+    parser.add_argument("--source-group-split", type=int, default=4)
+    parser.add_argument("--warmup", type=int, default=2)
+    parser.add_argument("--iterations", type=int, default=5)
+    parser.add_argument("--graph-replays", type=int, default=20)
+    parser.add_argument("--seed", type=int, default=1234)
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    rank, world, device, group = setup_distributed(args.world)
+    try:
+        hidden, topk_weights, topk_ids = make_inputs(args, rank, device)
+        weights = make_weights(args, device)
+        local_size = torch.tensor([hidden.shape[0]], dtype=torch.int32, device=device)
+        gathered_sizes = torch.empty(world, dtype=torch.int32, device=device)
+        dist.all_gather_into_tensor(
+            gathered_sizes, local_size, group=group.device_group
+        )
+        sizes = [int(size) for size in gathered_sizes.cpu().tolist()]
+        backend = get_tp_stage1_ag_backend(
+            group,
+            TpStage1AgConfig(
+                hidden=args.hidden,
+                experts=args.experts,
+                topk=args.topk,
+                source_group_split=args.source_group_split,
+                min_global_tokens=sum(sizes),
+            ),
+        )
+        padded_rows = backend.padded_rows(hidden.shape[0], sizes)
+
+        reference_calls = []
+        candidate_calls = []
+        reference = reference_call(
+            hidden,
+            topk_weights,
+            topk_ids,
+            weights,
+            padded_rows,
+            reference_calls,
+        )
+        candidate = candidate_call(
+            backend,
+            hidden,
+            topk_weights,
+            topk_ids,
+            weights,
+            sizes,
+            candidate_calls,
+        )
+        # Prime both ping-pong destinations before the all-ready, no-transport
+        # measurement reuses their steady-state payload.
+        candidate_call(
+            backend, hidden, topk_weights, topk_ids, weights, sizes
+        )
+        all_ready_output = candidate_call(
+            backend,
+            hidden,
+            topk_weights,
+            topk_ids,
+            weights,
+            sizes,
+            transport_mode="all_ready",
+        )
+        serial_output = candidate_call(
+            backend,
+            hidden,
+            topk_weights,
+            topk_ids,
+            weights,
+            sizes,
+            transport_mode="serial",
+        )
+        barrier(group)
+        workspace_metrics = validate_workspace(
+            backend, hidden, topk_weights, topk_ids, sizes, group
+        )
+        eager_metrics = validate_outputs(
+            reference,
+            candidate,
+            group,
+            sizes=sizes,
+            padded_rows=padded_rows,
+        )
+        all_ready_metrics = validate_outputs(
+            reference,
+            all_ready_output,
+            group,
+            sizes=sizes,
+            padded_rows=padded_rows,
+        )
+        serial_metrics = validate_outputs(
+            reference,
+            serial_output,
+            group,
+            sizes=sizes,
+            padded_rows=padded_rows,
+        )
+
+        reference_stage1_call = next(
+            call for name, call in reference_calls if name == "stage1"
+        )
+        reference_stage2_call = next(
+            call for name, call in reference_calls if name == "stage2"
+        )
+        candidate_stage1_call = next(
+            call for name, call in candidate_calls if name == "stage1"
+        )
+        candidate_stage2_call = next(
+            call for name, call in candidate_calls if name == "stage2"
+        )
+        candidate_ready_plan = candidate_stage1_call.keywords["ready_plan"]
+
+        def run_candidate_stage1_all_ready():
+            candidate_ready_plan.ready.fill_(-1)
+            candidate_ready_plan.work_queue.zero_()
+            return candidate_stage1_call()
+
+        reference_stage1_ms = time_call(
+            reference_stage1_call, group, args.warmup, args.iterations
+        )
+        reference_stage2_ms = time_call(
+            reference_stage2_call, group, args.warmup, args.iterations
+        )
+        candidate_stage1_ms = time_call(
+            run_candidate_stage1_all_ready,
+            group,
+            args.warmup,
+            args.iterations,
+        )
+        candidate_stage2_ms = time_call(
+            candidate_stage2_call, group, args.warmup, args.iterations
+        )
+
+        reference_ms = time_call(
+            lambda: reference_call(
+                hidden, topk_weights, topk_ids, weights, padded_rows
+            ),
+            group,
+            args.warmup,
+            args.iterations,
+        )
+        candidate_ms = time_call(
+            lambda: candidate_call(
+                backend, hidden, topk_weights, topk_ids, weights, sizes
+            ),
+            group,
+            args.warmup,
+            args.iterations,
+        )
+        candidate_all_ready_ms = time_call(
+            lambda: candidate_call(
+                backend,
+                hidden,
+                topk_weights,
+                topk_ids,
+                weights,
+                sizes,
+                transport_mode="all_ready",
+            ),
+            group,
+            args.warmup,
+            args.iterations,
+        )
+        candidate_serial_ms = time_call(
+            lambda: candidate_call(
+                backend,
+                hidden,
+                topk_weights,
+                topk_ids,
+                weights,
+                sizes,
+                transport_mode="serial",
+            ),
+            group,
+            args.warmup,
+            args.iterations,
+        )
+
+        graph, graph_output = capture_candidate(
+            lambda: candidate_call(
+                backend, hidden, topk_weights, topk_ids, weights, sizes
+            ),
+            group,
+        )
+        for _ in range(args.graph_replays):
+            graph.replay()
+        barrier(group)
+        graph_metrics = validate_outputs(
+            reference,
+            graph_output,
+            group,
+            sizes=sizes,
+            padded_rows=padded_rows,
+        )
+
+        if rank == 0:
+            fused_stage1_path_ms = candidate_ms - candidate_stage2_ms
+            all_ready_stage1_path_ms = (
+                candidate_all_ready_ms - candidate_stage2_ms
+            )
+            serial_stage1_path_ms = candidate_serial_ms - candidate_stage2_ms
+            same_work_comm_ms = max(
+                0.0, serial_stage1_path_ms - all_ready_stage1_path_ms
+            )
+            exposed_comm_ms = max(
+                0.0, fused_stage1_path_ms - all_ready_stage1_path_ms
+            )
+            print(
+                {
+                    "logical_global_tokens": sum(sizes),
+                    "physical_global_tokens": padded_rows * world,
+                    "sizes": sizes,
+                    "eager_correctness": eager_metrics,
+                    "all_ready_correctness": all_ready_metrics,
+                    "serial_correctness": serial_metrics,
+                    "workspace_correctness": workspace_metrics,
+                    "graph_correctness": graph_metrics,
+                    "reference_bf16_ag_plus_moe_ms": reference_ms,
+                    "fused_quantized_ag_stage1_plus_stage2_ms": candidate_ms,
+                    "same_work_all_ready_full_ms": candidate_all_ready_ms,
+                    "same_work_serial_full_ms": candidate_serial_ms,
+                    "reference_stage1_ms": reference_stage1_ms,
+                    "reference_stage2_ms": reference_stage2_ms,
+                    "candidate_stage1_all_ready_ms": candidate_stage1_ms,
+                    "candidate_stage2_ms": candidate_stage2_ms,
+                    "candidate_non_gemm_residual_ms": (
+                        candidate_ms - candidate_stage1_ms - candidate_stage2_ms
+                    ),
+                    "speedup": reference_ms / candidate_ms,
+                    "same_work_stage1_all_ready_ms": all_ready_stage1_path_ms,
+                    "same_work_stage1_fused_ms": fused_stage1_path_ms,
+                    "same_work_stage1_serial_ms": serial_stage1_path_ms,
+                    "same_work_stage1_speedup": (
+                        serial_stage1_path_ms / fused_stage1_path_ms
+                    ),
+                    "same_work_comm_ms": same_work_comm_ms,
+                    "same_work_exposed_comm_ms": exposed_comm_ms,
+                    "same_work_unhidden_comm": (
+                        exposed_comm_ms / same_work_comm_ms
+                        if same_work_comm_ms
+                        else 0.0
+                    ),
+                    "graph_replays": args.graph_replays,
+                },
+                flush=True,
+            )
+    finally:
+        cleanup_distributed()
+
+
+if __name__ == "__main__":
+    main()
