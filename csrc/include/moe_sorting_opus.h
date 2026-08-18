@@ -2689,9 +2689,12 @@ OPUS_D opus::index_t moe_sorting_stage_order_pack(opus::index_t ordered_pack,
     uint32_t chunk;
     uint32_t remote_index;
     remote_sources_mdiv.divmod(segment, chunk, remote_index);
-    const uint32_t source = remote_index >= static_cast<uint32_t>(rank)
-                                ? remote_index + 1
-                                : remote_index;
+    const uint32_t source_count = remote_sources_mdiv.divisor + 1;
+    // Match the staged HSA transport's per-destination ring order so that
+    // each expert's sorted rows become ready in the same order they appear.
+    uint32_t source = static_cast<uint32_t>(rank) + 1 + remote_index;
+    if(source >= source_count)
+        source -= source_count;
     return source * tokens_per_source_packs + chunk * chunk_packs_mdiv.divisor + offset;
 }
 } // namespace impl
