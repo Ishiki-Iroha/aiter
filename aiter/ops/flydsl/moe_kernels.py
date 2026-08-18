@@ -541,6 +541,30 @@ def _register_all_configs():
         _KERNEL_PARAMS.update(get_flydsl_stage1_kernels_int4_bf16(out))
         _KERNEL_PARAMS.update(get_flydsl_stage2_kernels_int4_bf16(out))
 
+    # Fixed production specialization validated by the TP/DP AllGather +
+    # Stage1 pipeline.  It is selected only by the structured TP_AG_READY_V1
+    # backend, not the generic tuner.  The 384-wide GUGU tile covers the full
+    # DSV4 per-rank intermediate dimension in one N tile.
+    _KERNEL_PARAMS[
+        "flydsl_moe1_afp8_wfp4_bf16_t64x384x256_tpag_v1"
+    ] = {
+        "stage": 1,
+        "a_dtype": "fp8",
+        "b_dtype": "fp4",
+        "out_dtype": "fp8",
+        "tile_m": 64,
+        "tile_n": 384,
+        "tile_k": 256,
+        "MPerBlock": 64,
+        "waves_per_eu": 2,
+        "persist_m": 1,
+        "k_batch": 1,
+        "b_nt": 0,
+        "gate_mode": "interleave",
+        "xcd_swizzle": 0,
+        "k_wave": 1,
+    }
+
 
 _register_all_configs()
 

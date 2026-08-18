@@ -488,6 +488,14 @@ def compile_mixed_moe_gemm1_common(
     e_vec_s1 = min(tile_n // 32, 8)
     if need_quant:
         e_vec_s1 = max(2, e_vec_s1)
+    if gate_up_interleave and not is_splitk:
+        gui_epilog_tile_n = tile_n // 2
+        gui_epilog_nlane = min(32, gui_epilog_tile_n // e_vec_s1)
+        if (
+            total_threads % gui_epilog_nlane
+            or gui_epilog_tile_n % (gui_epilog_nlane * e_vec_s1)
+        ):
+            e_vec_s1 = 2
     num_threads_per_quant_blk_s1 = 32 // e_vec_s1
     shuffle_dists_s1 = []
     sh_val = 1
@@ -4828,34 +4836,6 @@ def compile_mixed_moe_gemm2_common(
                         ts_valid = arith.andi(t_valid, s_valid)
                         t_safe = arith.select(ts_valid, t_i32, arith.constant(0))
                         s_safe = arith.select(ts_valid, s_i32, arith.constant(0))
-                        if const_expr(source_ready_chunk_major_a):
-                            c_sources = arith.constant(
-                                source_ready_source_count, type=T.i32
-                            )
-                            c_chunks = arith.constant(
-                                source_ready_chunks_per_source, type=T.i32
-                            )
-                            tokens_per_source = arith.divui(
-                                arith.unwrap(tokens_i32), arith.unwrap(c_sources)
-                            )
-                            tokens_per_chunk = arith.divui(
-                                tokens_per_source, arith.unwrap(c_chunks)
-                            )
-                            source = arith.divui(
-                                arith.unwrap(t_safe), tokens_per_source
-                            )
-                            local = arith.remui(
-                                arith.unwrap(t_safe), tokens_per_source
-                            )
-                            chunk = arith.divui(local, tokens_per_chunk)
-                            chunk_offset = arith.remui(local, tokens_per_chunk)
-                            chunk_source = arith.addi(
-                                arith.muli(chunk, arith.unwrap(c_sources)), source
-                            )
-                            t_safe = arith.addi(
-                                arith.muli(chunk_source, tokens_per_chunk),
-                                chunk_offset,
-                            )
                         row_ts_i32 = t_safe * topk_i32 + s_safe
                         row_ts_idx = arith.index_cast(T.index, row_ts_i32)
 

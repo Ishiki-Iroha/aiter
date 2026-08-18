@@ -10,7 +10,7 @@ mapping remains available temporarily so existing benchmarks keep working.
 """
 
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import Any
 
 import torch
 
@@ -40,8 +40,6 @@ class Stage1ReadyPlan:
     queue_workers: int
     stage_counts: tuple[int, ...]
     stage_masks: tuple[int, ...]
-
-    mode: ClassVar[str] = "tp_ag_ready_v1"
 
     def __post_init__(self) -> None:
         tensors = {
@@ -82,10 +80,13 @@ class Stage1ReadyPlan:
         if self.queue_workers <= 0:
             raise ValueError("queue_workers must be positive")
 
-        if len(self.stage_counts) < 2:
-            raise ValueError("TP_AG_READY_V1 requires at least two ready stages")
         if len(self.stage_masks) != len(self.stage_counts):
             raise ValueError("stage_masks and stage_counts must have the same length")
+        if len(self.stage_counts) == 1:
+            raise ValueError(
+                "TP_AG_READY_V1 requires either dynamic scheduling or at least "
+                "two static ready stages"
+            )
         if any(count <= 0 for count in self.stage_counts):
             raise ValueError("stage_counts must be positive")
         if any(mask <= 0 for mask in self.stage_masks):
@@ -101,6 +102,18 @@ class Stage1ReadyPlan:
     @property
     def dependency_count(self) -> int:
         return self.source_count * self.chunks_per_source
+
+    @property
+    def mode(self) -> str:
+        return (
+            "tp_ag_ready_v1_static"
+            if self.stage_counts
+            else "tp_ag_ready_v1_dynamic"
+        )
+
+    @property
+    def queue_eligible(self) -> bool:
+        return bool(self.stage_counts)
 
     @property
     def source_work_count(self) -> int:
@@ -125,7 +138,7 @@ class Stage1ReadyPlan:
             "source_ready_k_sources": 1,
             "source_work_count": self.source_work_count,
             "source_ready_queue_workers": self.queue_workers,
-            "source_ready_queue_eligible": True,
+            "source_ready_queue_eligible": self.queue_eligible,
             "source_ready_queue_stage_counts": self.stage_counts,
             "source_ready_queue_stage_masks": self.stage_masks,
         }

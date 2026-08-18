@@ -713,6 +713,9 @@ def _fused_moe_impl(
     *,
     _q_dtype_a: torch.dtype | None = None,
     _metadata_transform: Callable | None = None,
+    _prepared_stage1: PreparedStage1Input | None = None,
+    _prepare_stage1: Callable | None = None,
+    _sorting_extra_args: dict | None = None,
     _stage1_extra_args: dict | None = None,
     _stage2_extra_args: dict | None = None,
 ) -> torch.Tensor:
@@ -775,6 +778,17 @@ def _fused_moe_impl(
                 q_dtype_a = dtypes.bf16
         elif activation == ActivationType.Swiglu and gate_mode == GateMode.SEPARATED:
             q_dtype_a = dtypes.bf16 if M < _SWIGLU_MXFP4_BF16_BOUND else dtypes.fp4x2
+        elif (
+            activation == ActivationType.Silu
+            and gate_mode == GateMode.INTERLEAVE
+            and get_gfx() == "gfx950"
+        ):
+            # GUGU-interleaved MXFP4 weights use the A8W4 shuffle/layout.  The
+            # small-M A16W4 CK heuristic has no BF16 x FP4 GUGU specialization
+            # (a clean JIT build otherwise emits an A4W4 dispatcher and fails
+            # at runtime).  Keep this layout on the matching A8W4 path for all
+            # M on gfx950; separated/SiTUv2 A16W4 behavior is unchanged.
+            q_dtype_a = dtypes.fp8
         elif activation == ActivationType.Swiglu or gate_mode == GateMode.INTERLEAVE:
             if get_gfx() != "gfx950" or M < bf16_fp8_bound:
                 q_dtype_a = dtypes.bf16
@@ -792,8 +806,16 @@ def _fused_moe_impl(
     if _q_dtype_a is not None:
         q_dtype_a = _q_dtype_a
 
+    if _prepared_stage1 is not None and _prepare_stage1 is not None:
+        raise ValueError(
+            "provide either _prepared_stage1 or _prepare_stage1, not both"
+        )
     grouped_a8w4_out = None
-    if is_flydsl_available():
+    if (
+        _prepared_stage1 is None
+        and _prepare_stage1 is None
+        and is_flydsl_available()
+    ):
         try:
             from aiter.ops.flydsl.grouped_moe_gfx1250 import (
                 grouped_gemm_gfx1250_a8w4,
@@ -910,6 +932,7 @@ def _fused_moe_impl(
         "gfx950",
     ), f"FLAT fmoe asm kernels are gfx942/gfx950-only; refusing to launch on {get_gfx()}. "
 
+    sorting_extra_args = dict(_sorting_extra_args or {})
     sort_m_indices = None
     sort_reverse_sorted = None
     if metadata.output_aux:
@@ -941,6 +964,7 @@ def _fused_moe_impl(
             block_size_M,
             accumulate=_atomic,
             output_aux=True,
+            **sorting_extra_args,
         )
         local_topk_ids = None
     else:
@@ -957,6 +981,7 @@ def _fused_moe_impl(
             return_local_topk_ids=need_local_topk_ids,
             accumulate=not stage2_uses_route_reduce(metadata.stage2),
             flat=metadata.flat,
+            **sorting_extra_args,
         )
         if need_local_topk_ids:
             (
@@ -974,7 +999,22 @@ def _fused_moe_impl(
             local_topk_ids = None
     _opus_a8w4.check_route_bucket_metadata(metadata, sorted_expert_ids, logger)
 
+    if _prepare_stage1 is not None:
+        _prepared_stage1 = _prepare_stage1(
+            metadata=metadata,
+            sorted_ids=sorted_ids,
+            sorted_weights=sorted_weights,
+            sorted_expert_ids=sorted_expert_ids,
+            num_valid_ids=num_valid_ids,
+        )
+        if not isinstance(_prepared_stage1, PreparedStage1Input):
+            raise TypeError(
+                "_prepare_stage1 must return PreparedStage1Input"
+            )
+
     if metadata.run_1stage:
+        if _prepared_stage1 is not None:
+            raise ValueError("prepared Stage1 input requires a two-stage MoE kernel")
         _stage1_call = functools.partial(
             metadata.stage1,
             hidden_states,
@@ -1041,6 +1081,7 @@ def _fused_moe_impl(
             m_indices=sort_m_indices,
             reverse_sorted=sort_reverse_sorted,
             _metadata_transform=_metadata_transform,
+            _prepared_stage1=_prepared_stage1,
             _stage1_extra_args=_stage1_extra_args,
             _stage2_extra_args=_stage2_extra_args,
         )
@@ -1474,6 +1515,7 @@ def _flydsl_stage1_wrapper(
         w1_scale=w1_scale,
         a1_scale=a1_scale,
         sorted_weights=sorted_weights,
+        persist_m=parsed.get("persist_m", 0),
         use_async_copy=True,
         k_batch=parsed.get("k_batch", 1),
         waves_per_eu=parsed.get("waves_per_eu", 3),
@@ -2967,10 +3009,18 @@ def fused_moe_2stages(
 ):
     quant_func = get_quant(quant_type)
     gate_mode = GateMode(gate_mode)
-    token_num, _ = hidden_states.shape
+    token_num = (
+        _prepared_stage1.values.shape[0]
+        if _prepared_stage1 is not None
+        else hidden_states.shape[0]
+    )
     E, model_dim, inter_dim = get_inter_dim(w1.shape, w2.shape)
     dtype = moe_out.dtype
-    device = hidden_states.device
+    device = (
+        _prepared_stage1.values.device
+        if _prepared_stage1 is not None
+        else hidden_states.device
+    )
     _sort_moe_buf = moe_out
     if moe_out.numel() == 0:
         moe_out = torch.empty((token_num, model_dim), dtype=dtype, device=device)
@@ -3008,6 +3058,10 @@ def fused_moe_2stages(
         if _prepared_stage1.values.shape[-1] != model_dim:
             raise ValueError(
                 "prepared Stage1 values hidden dimension does not match model_dim"
+            )
+        if moe_out.shape[0] != _prepared_stage1.values.shape[0]:
+            raise ValueError(
+                "prepared Stage1 row count must match the logical MoE output rows"
             )
         if _prepared_stage1.scales.shape != (
             _prepared_stage1.values.shape[0],
