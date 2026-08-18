@@ -11,12 +11,15 @@ whether the optional dependency exists before relying on FlyDSL kernels.
 from packaging.version import Version
 
 from .moe_common import GateMode
+from .moe_stage1_ready import PreparedStage1Input, Stage1ReadyPlan
 from .utils import is_flydsl_available
 
 _MIN_FLYDSL_VERSION = Version("0.2.4")
 
 __all__ = [
     "GateMode",
+    "PreparedStage1Input",
+    "Stage1ReadyPlan",
     "is_flydsl_available",
 ]
 

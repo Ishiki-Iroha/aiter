@@ -10,6 +10,7 @@ import re
 import torch
 
 from aiter.ops.flydsl.kernels.tensor_shim import ptr_arg
+from aiter.ops.flydsl.moe_stage1_ready import Stage1ReadyPlan
 
 _KERNEL_PARAMS: dict[str, dict] = {}
 
@@ -2049,6 +2050,7 @@ def flydsl_moe_stage1(
     swiglu_limit: float | None = None,
     k_wave: int = 1,
     v2_output_layout: bool = False,
+    ready_plan: Stage1ReadyPlan | None = None,
     source_ready: torch.Tensor | None = None,
     tile_source_masks: torch.Tensor | None = None,
     tile_schedule: torch.Tensor | None = None,
@@ -2088,6 +2090,55 @@ def flydsl_moe_stage1(
         Basic:                      out
         fuse_quant:                 (out, out_scale_sorted)
     """
+    if ready_plan is not None:
+        legacy_ready_args_configured = any(
+            (
+                source_ready is not None,
+                tile_source_masks is not None,
+                tile_schedule is not None,
+                source_work_queue is not None,
+                source_count != 0,
+                source_ready_chunk_major_a,
+                source_ready_chunk_major_scale,
+                source_ready_source_count != 1,
+                source_ready_chunks_per_source != 1,
+                source_ready_k_batch_wait,
+                source_ready_k_major_a,
+                source_ready_k_chunks != 0,
+                source_ready_k_sources != 1,
+                source_work_count != 0,
+                source_ready_queue_workers != 0,
+                source_ready_queue_eligible,
+                bool(source_ready_queue_stage_counts),
+                bool(source_ready_queue_stage_masks),
+            )
+        )
+        if legacy_ready_args_configured:
+            raise ValueError(
+                "ready_plan cannot be combined with legacy source_ready arguments"
+            )
+        ready_kwargs = ready_plan.as_flydsl_kwargs()
+    else:
+        ready_kwargs = {
+            "source_ready": source_ready,
+            "tile_source_masks": tile_source_masks,
+            "tile_schedule": tile_schedule,
+            "source_work_queue": source_work_queue,
+            "source_count": source_count,
+            "source_ready_chunk_major_a": source_ready_chunk_major_a,
+            "source_ready_chunk_major_scale": source_ready_chunk_major_scale,
+            "source_ready_source_count": source_ready_source_count,
+            "source_ready_chunks_per_source": source_ready_chunks_per_source,
+            "source_ready_k_batch_wait": source_ready_k_batch_wait,
+            "source_ready_k_major_a": source_ready_k_major_a,
+            "source_ready_k_chunks": source_ready_k_chunks,
+            "source_ready_k_sources": source_ready_k_sources,
+            "source_work_count": source_work_count,
+            "source_ready_queue_workers": source_ready_queue_workers,
+            "source_ready_queue_eligible": source_ready_queue_eligible,
+            "source_ready_queue_stage_counts": source_ready_queue_stage_counts,
+            "source_ready_queue_stage_masks": source_ready_queue_stage_masks,
+        }
     return _flydsl_moe_stage1_impl(
         a=a,
         w1=w1,
@@ -2124,24 +2175,7 @@ def flydsl_moe_stage1(
         swiglu_limit=swiglu_limit,
         k_wave=k_wave,
         v2_output_layout=v2_output_layout,
-        source_ready=source_ready,
-        tile_source_masks=tile_source_masks,
-        tile_schedule=tile_schedule,
-        source_work_queue=source_work_queue,
-        source_count=source_count,
-        source_ready_chunk_major_a=source_ready_chunk_major_a,
-        source_ready_chunk_major_scale=source_ready_chunk_major_scale,
-        source_ready_source_count=source_ready_source_count,
-        source_ready_chunks_per_source=source_ready_chunks_per_source,
-        source_ready_k_batch_wait=source_ready_k_batch_wait,
-        source_ready_k_major_a=source_ready_k_major_a,
-        source_ready_k_chunks=source_ready_k_chunks,
-        source_ready_k_sources=source_ready_k_sources,
-        source_work_count=source_work_count,
-        source_ready_queue_workers=source_ready_queue_workers,
-        source_ready_queue_eligible=source_ready_queue_eligible,
-        source_ready_queue_stage_counts=source_ready_queue_stage_counts,
-        source_ready_queue_stage_masks=source_ready_queue_stage_masks,
+        **ready_kwargs,
     )
 
 

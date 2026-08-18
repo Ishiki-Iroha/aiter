@@ -45,6 +45,7 @@ except ImportError:
         return False
 
 
+from aiter.ops.flydsl.moe_stage1_ready import Stage1ReadyPlan
 from aiter.ops.flydsl.mxfp4_kname import (
     _is_mxfp4_kname,
     _parse_mxfp4_g1_kname,
@@ -1435,6 +1436,7 @@ def _flydsl_stage1_wrapper(
     model_dim_pad: int = 0,
     out_dtype: str | None = None,
     v2_output_layout: bool = False,
+    ready_plan: Stage1ReadyPlan | None = None,
     **_kwargs,
 ):
     inter_dim_pad, model_dim_pad = _get_padding_for_flydsl(
@@ -1486,6 +1488,7 @@ def _flydsl_stage1_wrapper(
         swiglu_limit=swiglu_limit,
         k_wave=parsed.get("k_wave", 1),
         v2_output_layout=v2_output_layout,
+        ready_plan=ready_plan,
     )
 
 
