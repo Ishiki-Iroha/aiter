@@ -193,7 +193,7 @@ class TpStage1AgConfig:
     experts: int
     topk: int
     chunks_per_source: int = 4
-    queue_workers: int = 128
+    queue_workers: int = 256
     source_group_split: int = 4
     route_ag_blocks: int = 16
     slot_count: int = 2
@@ -450,13 +450,14 @@ class _TpStage1AgSlot:
             source_count=self.world,
             chunks_per_source=self.config.chunks_per_source,
         )
-        tile_schedule = build_tile_ready_stage_schedule(
-            tile_source_masks,
-            sorted_expert_ids,
-            num_valid_ids,
-            self.schedule_stage_masks,
-            tile_m=64,
-            experts=self.config.experts,
+        # Preserve the expert-major order produced by the ordinary MoE sort.
+        # Global arrival-stage bucketing destroys weight locality and adds
+        # roughly 0.38 ms to all-ready G1 on the DSV4 TP8 shape.  Per-tile
+        # ready masks still enforce the actual communication dependency.
+        tile_schedule = torch.arange(
+            tile_source_masks.numel(),
+            dtype=torch.int32,
+            device=tile_source_masks.device,
         )
         plan = Stage1ReadyPlan(
             ready=self.ready,

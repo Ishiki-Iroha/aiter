@@ -25,7 +25,7 @@ from dataclasses import replace
 import torch
 import torch.distributed as dist
 
-from aiter import ActivationType, QuantType, dtypes
+from aiter import ActivationType, QuantType, dtypes, mxfp4_moe_sort_fwd
 from aiter.dist.communication_op import tensor_model_parallel_all_gather
 from aiter.dist.parallel_state import (
     ensure_model_parallel_initialized,
@@ -41,9 +41,14 @@ from aiter.dist.parallel_state import (
 from aiter.fused_moe import _fused_moe_impl
 from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
 from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe_kernels import (
+    flydsl_moe_stage1,
+    get_flydsl_kernel_params,
+)
 from aiter.ops.flydsl.moe_stage1_ag import (
     TP_AG_READY_V1_KID,
     TpStage1AgConfig,
+    build_tile_ready_stage_schedule,
     close_tp_stage1_ag_backends,
     get_tp_stage1_ag_backend,
 )
@@ -320,6 +325,140 @@ def time_call(fn, group, warmup: int, iterations: int) -> float:
         dist.all_reduce(sample, op=dist.ReduceOp.MAX, group=group.device_group)
         samples.append(float(sample.item()))
     return statistics.median(samples)
+
+
+def make_stage1_ablation_call(
+    base_call,
+    *,
+    a: torch.Tensor,
+    a1_scale: torch.Tensor,
+    use_ready: bool,
+    use_queue: bool,
+    chunk_major_a: bool,
+    chunk_major_scale: bool,
+    persist_m: int | None = None,
+    tile_schedule: torch.Tensor | None = None,
+    queue_workers: int | None = None,
+):
+    """Clone the captured production G1 call while changing one TPAG mechanism."""
+
+    args = base_call.args
+    kwargs = base_call.keywords
+    plan = kwargs["ready_plan"]
+    parsed = get_flydsl_kernel_params(TP_AG_READY_V1_KID)
+    if parsed is None:
+        raise RuntimeError(f"missing FlyDSL config for {TP_AG_READY_V1_KID}")
+    effective_queue_workers = (
+        plan.queue_workers if queue_workers is None else queue_workers
+    )
+    def call():
+        if use_queue:
+            plan.work_queue.zero_()
+        ready_kwargs = {}
+        if use_ready:
+            ready_kwargs = {
+                "source_ready": plan.ready,
+                "tile_source_masks": plan.tile_source_masks,
+                "tile_schedule": (
+                    plan.tile_schedule if tile_schedule is None else tile_schedule
+                ),
+                "source_count": plan.dependency_count,
+                "source_ready_chunk_major_a": chunk_major_a,
+                "source_ready_chunk_major_scale": chunk_major_scale,
+                "source_ready_source_count": plan.source_count,
+                "source_ready_chunks_per_source": plan.chunks_per_source,
+                "source_work_queue": plan.work_queue if use_queue else None,
+                "source_work_count": plan.source_work_count if use_queue else 0,
+                "source_ready_queue_workers": (
+                    effective_queue_workers if use_queue else 0
+                ),
+                "source_ready_queue_eligible": (
+                    plan.queue_eligible if use_queue else False
+                ),
+                "source_ready_queue_stage_counts": (
+                    plan.stage_counts if use_queue else ()
+                ),
+                "source_ready_queue_stage_masks": (
+                    plan.stage_masks if use_queue else ()
+                ),
+            }
+        return flydsl_moe_stage1(
+            a=a,
+            w1=args[1],
+            sorted_token_ids=args[3],
+            sorted_expert_ids=args[4],
+            num_valid_ids=args[5],
+            out=args[6],
+            topk=args[7],
+            tile_m=parsed["tile_m"],
+            tile_n=parsed["tile_n"],
+            tile_k=parsed["tile_k"],
+            a_dtype=parsed["a_dtype"],
+            b_dtype=parsed["b_dtype"],
+            out_dtype=parsed["out_dtype"],
+            act="silu",
+            situ_beta=kwargs.get("situ_beta", 1.0),
+            situ_linear_beta=kwargs.get("situ_linear_beta", 1.0),
+            w1_scale=kwargs["w1_scale"],
+            a1_scale=a1_scale,
+            sorted_weights=kwargs.get("sorted_weights"),
+            persist_m=(
+                parsed.get("persist_m", 0) if persist_m is None else persist_m
+            ),
+            use_async_copy=True,
+            k_batch=parsed.get("k_batch", 1),
+            waves_per_eu=parsed.get("waves_per_eu", 3),
+            b_nt=parsed.get("b_nt", 2),
+            gate_mode=parsed.get("gate_mode", "separated"),
+            inter_dim_pad=kwargs.get("inter_dim_pad", 0),
+            model_dim_pad=kwargs.get("model_dim_pad", 0),
+            bias=kwargs.get("bias1"),
+            topk_ids=kwargs.get("topk_ids"),
+            a_scale_one=parsed.get("a_scale_one", False),
+            xcd_swizzle=parsed.get("xcd_swizzle", 0),
+            swiglu_limit=kwargs.get("swiglu_limit"),
+            k_wave=parsed.get("k_wave", 1),
+            v2_output_layout=kwargs.get("v2_output_layout", False),
+            **ready_kwargs,
+        )
+
+    return call
+
+
+def validate_stage1_ablation(reference, candidate, group, name: str) -> None:
+    reference_tensors = reference if isinstance(reference, tuple) else (reference,)
+    candidate_tensors = candidate if isinstance(candidate, tuple) else (candidate,)
+    if len(reference_tensors) != len(candidate_tensors):
+        raise AssertionError(f"{name}: Stage1 return arity changed")
+    mismatch_counts = torch.zeros(1, dtype=torch.int64, device=reference_tensors[0].device)
+    for index, (expected, actual) in enumerate(zip(reference_tensors, candidate_tensors)):
+        if expected.shape != actual.shape or expected.dtype != actual.dtype:
+            raise AssertionError(
+                f"{name}: Stage1 tensor contract changed: "
+                f"{expected.shape}/{expected.dtype} vs {actual.shape}/{actual.dtype}"
+            )
+        if index:
+            continue
+        mismatch_counts[0] = (
+            expected.contiguous().view(torch.uint8)
+            != actual.contiguous().view(torch.uint8)
+        ).sum()
+    dist.all_reduce(
+        mismatch_counts, op=dist.ReduceOp.SUM, group=group.device_group
+    )
+    if mismatch_counts.sum().item():
+        raise AssertionError(
+            f"{name}: Stage1 bit mismatches={mismatch_counts.cpu().tolist()}"
+        )
+
+
+def run_stage2_with_stage1_output(stage2_call, stage1_output):
+    args = list(stage2_call.args)
+    args[0] = stage1_output[0]
+    args[6] = torch.empty_like(args[6])
+    kwargs = dict(stage2_call.keywords)
+    kwargs["a2_scale"] = stage1_output[1]
+    return stage2_call.func(*args, **kwargs)
 
 
 def compact_logical_rows(
@@ -627,10 +766,255 @@ def main() -> None:
         )
         candidate_ready_plan = candidate_stage1_call.keywords["ready_plan"]
 
+        chunks = backend.config.chunks_per_source
+        rows_per_chunk = padded_rows // chunks
+        chunk_major_values = candidate_stage1_call.args[0]
+        chunk_major_scales = candidate_stage1_call.keywords["a1_scale"]
+        # The production buffers are populated by HSA/SDMA writes, so dropping
+        # the system-scope acquire on them is intentionally incorrect.  Clone
+        # them once through a GPU kernel to build a coherent diagnostic input;
+        # this lets the ablation remove only the acquire instructions without
+        # also measuring stale peer-write visibility.
+        coherent_chunk_major_values = chunk_major_values.clone()
+        coherent_chunk_major_scales = chunk_major_scales.clone()
+        logical_values = (
+            chunk_major_values.view(
+                chunks, world, rows_per_chunk, args.hidden
+            )
+            .permute(1, 0, 2, 3)
+            .reshape_as(chunk_major_values)
+            .contiguous()
+        )
+        logical_scales = (
+            chunk_major_scales.view(
+                chunks,
+                world,
+                rows_per_chunk,
+                args.hidden // 32,
+            )
+            .permute(1, 0, 2, 3)
+            .reshape_as(chunk_major_scales)
+            .contiguous()
+        )
+        sorted_scales = mxfp4_moe_sort_fwd(
+            logical_scales,
+            sorted_ids=candidate_stage1_call.args[3],
+            num_valid_ids=candidate_stage1_call.args[5],
+            token_num=padded_rows * world,
+            cols=args.hidden,
+        ).contiguous()
+        identity_tile_schedule = torch.arange(
+            candidate_ready_plan.tile_schedule.numel(),
+            dtype=torch.int32,
+            device=device,
+        )
+        workspace_set = backend._workspaces[padded_rows]
+        arrival_stage_masks = workspace_set.slots[0].schedule_stage_masks
+        arrival_tile_schedule = build_tile_ready_stage_schedule(
+            candidate_ready_plan.tile_source_masks,
+            candidate_stage1_call.args[4],
+            candidate_stage1_call.args[5],
+            arrival_stage_masks,
+            tile_m=64,
+            experts=args.experts,
+        )
+        ablation_queue_workers = 128
+        static_persist_m = (
+            candidate_stage1_call.args[4].numel()
+            + ablation_queue_workers
+            - 1
+        ) // ablation_queue_workers
+
+        stage1_ablation_calls = {
+            "ready_dynamic_q64_raw_scale": make_stage1_ablation_call(
+                candidate_stage1_call,
+                a=coherent_chunk_major_values,
+                a1_scale=coherent_chunk_major_scales,
+                use_ready=True,
+                use_queue=True,
+                chunk_major_a=True,
+                chunk_major_scale=True,
+                tile_schedule=arrival_tile_schedule,
+                queue_workers=64,
+            ),
+            "ready_dynamic_coherent_raw_scale": make_stage1_ablation_call(
+                candidate_stage1_call,
+                a=coherent_chunk_major_values,
+                a1_scale=coherent_chunk_major_scales,
+                use_ready=True,
+                use_queue=True,
+                chunk_major_a=True,
+                chunk_major_scale=True,
+                tile_schedule=arrival_tile_schedule,
+                queue_workers=128,
+            ),
+            "ready_dynamic_q192_raw_scale": make_stage1_ablation_call(
+                candidate_stage1_call,
+                a=coherent_chunk_major_values,
+                a1_scale=coherent_chunk_major_scales,
+                use_ready=True,
+                use_queue=True,
+                chunk_major_a=True,
+                chunk_major_scale=True,
+                tile_schedule=arrival_tile_schedule,
+                queue_workers=192,
+            ),
+            "ready_dynamic_q256_raw_scale": make_stage1_ablation_call(
+                candidate_stage1_call,
+                a=coherent_chunk_major_values,
+                a1_scale=coherent_chunk_major_scales,
+                use_ready=True,
+                use_queue=True,
+                chunk_major_a=True,
+                chunk_major_scale=True,
+                tile_schedule=arrival_tile_schedule,
+                queue_workers=256,
+            ),
+            "ready_dynamic_q320_raw_scale": make_stage1_ablation_call(
+                candidate_stage1_call,
+                a=coherent_chunk_major_values,
+                a1_scale=coherent_chunk_major_scales,
+                use_ready=True,
+                use_queue=True,
+                chunk_major_a=True,
+                chunk_major_scale=True,
+                tile_schedule=arrival_tile_schedule,
+                queue_workers=320,
+            ),
+            "ready_dynamic_identity_q128_raw_scale": make_stage1_ablation_call(
+                candidate_stage1_call,
+                a=coherent_chunk_major_values,
+                a1_scale=coherent_chunk_major_scales,
+                use_ready=True,
+                use_queue=True,
+                chunk_major_a=True,
+                chunk_major_scale=True,
+                tile_schedule=identity_tile_schedule,
+                queue_workers=128,
+            ),
+            "ready_dynamic_identity_q256_raw_scale": make_stage1_ablation_call(
+                candidate_stage1_call,
+                a=coherent_chunk_major_values,
+                a1_scale=coherent_chunk_major_scales,
+                use_ready=True,
+                use_queue=True,
+                chunk_major_a=True,
+                chunk_major_scale=True,
+                tile_schedule=identity_tile_schedule,
+                queue_workers=256,
+            ),
+            "ready_dynamic_raw_scale": make_stage1_ablation_call(
+                candidate_stage1_call,
+                a=coherent_chunk_major_values,
+                a1_scale=coherent_chunk_major_scales,
+                use_ready=True,
+                use_queue=True,
+                chunk_major_a=True,
+                chunk_major_scale=True,
+                tile_schedule=arrival_tile_schedule,
+                queue_workers=128,
+            ),
+            "ready_dynamic_sorted_scale": make_stage1_ablation_call(
+                candidate_stage1_call,
+                a=coherent_chunk_major_values,
+                a1_scale=sorted_scales,
+                use_ready=True,
+                use_queue=True,
+                chunk_major_a=True,
+                chunk_major_scale=False,
+                tile_schedule=arrival_tile_schedule,
+                queue_workers=128,
+            ),
+            "ready_dynamic_rank_major": make_stage1_ablation_call(
+                candidate_stage1_call,
+                a=logical_values,
+                a1_scale=sorted_scales,
+                use_ready=True,
+                use_queue=True,
+                chunk_major_a=False,
+                chunk_major_scale=False,
+                tile_schedule=arrival_tile_schedule,
+                queue_workers=128,
+            ),
+            "ready_static_default_rank_major": make_stage1_ablation_call(
+                candidate_stage1_call,
+                a=logical_values,
+                a1_scale=sorted_scales,
+                use_ready=True,
+                use_queue=False,
+                chunk_major_a=False,
+                chunk_major_scale=False,
+                tile_schedule=arrival_tile_schedule,
+            ),
+            "ready_static_default_identity": make_stage1_ablation_call(
+                candidate_stage1_call,
+                a=logical_values,
+                a1_scale=sorted_scales,
+                use_ready=True,
+                use_queue=False,
+                chunk_major_a=False,
+                chunk_major_scale=False,
+                tile_schedule=identity_tile_schedule,
+            ),
+            "ready_static_identity_raw_scale": make_stage1_ablation_call(
+                candidate_stage1_call,
+                a=coherent_chunk_major_values,
+                a1_scale=coherent_chunk_major_scales,
+                use_ready=True,
+                use_queue=False,
+                chunk_major_a=True,
+                chunk_major_scale=True,
+                tile_schedule=identity_tile_schedule,
+            ),
+            "plain_persistent": make_stage1_ablation_call(
+                candidate_stage1_call,
+                a=logical_values,
+                a1_scale=sorted_scales,
+                use_ready=False,
+                use_queue=False,
+                chunk_major_a=False,
+                chunk_major_scale=False,
+                persist_m=static_persist_m,
+            ),
+            "stage_order_plain": make_stage1_ablation_call(
+                candidate_stage1_call,
+                a=logical_values,
+                a1_scale=sorted_scales,
+                use_ready=False,
+                use_queue=False,
+                chunk_major_a=False,
+                chunk_major_scale=False,
+            ),
+        }
+        if len(set(sizes)) != 1:
+            # The diagnostic rank-major reconstruction assumes equal physical
+            # source strides.  Uneven-DP coverage still validates the complete
+            # production backend, workspace, and graph path below.
+            stage1_ablation_calls = {}
+
         def run_candidate_stage1_all_ready():
             candidate_ready_plan.ready.fill_(-1)
             candidate_ready_plan.work_queue.zero_()
             return candidate_stage1_call()
+
+        reference_stage1_output = run_candidate_stage1_all_ready()
+        for name, call in stage1_ablation_calls.items():
+            stage1_output = call()
+            validate_stage1_ablation(
+                reference_stage1_output,
+                stage1_output,
+                group,
+                name,
+            )
+            validate_outputs(
+                candidate,
+                run_stage2_with_stage1_output(
+                    candidate_stage2_call, stage1_output
+                ),
+                group,
+                sizes=sizes,
+                padded_rows=padded_rows,
+            )
 
         reference_stage1_ms = time_call(
             reference_stage1_call, group, args.warmup, args.iterations
@@ -653,6 +1037,10 @@ def main() -> None:
         candidate_stage2_ms = time_call(
             candidate_stage2_call, group, args.warmup, args.iterations
         )
+        stage1_ablation_ms = {
+            name: time_call(call, group, args.warmup, args.iterations)
+            for name, call in stage1_ablation_calls.items()
+        }
 
         reference_ms = time_call(
             lambda: reference_call(
@@ -761,6 +1149,7 @@ def main() -> None:
                     "reference_flydsl_stage1_ms": flydsl_reference_stage1_ms,
                     "reference_stage2_ms": reference_stage2_ms,
                     "candidate_stage1_all_ready_ms": candidate_stage1_ms,
+                    "stage1_ablation_ms": stage1_ablation_ms,
                     "candidate_stage2_ms": candidate_stage2_ms,
                     "candidate_non_gemm_residual_ms": (
                         candidate_ms - candidate_stage1_ms - candidate_stage2_ms
