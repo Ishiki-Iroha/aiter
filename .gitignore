@@ -23,6 +23,7 @@ aiter/install_mode
 # Compiled Dynamic libraries
 *.so
 *.so.*
+/aiter/jit/libmoe_stage1_ag_submit.lock
 *.dylib
 *.dll
 build
