@@ -49,7 +49,7 @@ from functools import lru_cache
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl.expr import const_expr, gpu, range_constexpr, vector
+from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
 from aiter.ops.flydsl.utils import get_shared_memory_per_block
@@ -102,9 +102,6 @@ def _is_contiguous_from_dim1(t: torch.Tensor) -> bool:
     return True
 
 
-# Other helpers
-
-
 def rms_reduce_add(x, lane, broadcast_half=True):
     v = x
     for sh_exp in range_constexpr(_LOG2_RMS_GROUP):
@@ -133,23 +130,22 @@ def mrope_cos_sin(
     no branching -- valid for any ``col``, not just ``col < WAVE``
     (this is a pure function of the column value)."""
     if const_expr(is_interleaved):
-        mid = col % fx.Int32(3)
-        is_mid1 = mid == fx.Int32(1)
+        mid = col % 3
+        is_mid1 = mid == 1
         boundary = is_mid1.select(
             fx.Int32(mrope_section[1] * 3), fx.Int32(mrope_section[2] * 3)
         )
         in_range = col < boundary
-        use_mid = (mid != fx.Int32(0)) & in_range
+        use_mid = (mid != 0) & in_range
         sect_idx = use_mid.select(mid, fx.Int32(0))
     else:
-        in_section_0 = col < fx.Int32(mrope_section[0])
-        in_section_1 = col < fx.Int32(mrope_section[0] + mrope_section[1])
+        in_section_0 = col < mrope_section[0]
+        in_section_1 = col < mrope_section[0] + mrope_section[1]
         sect_idx = in_section_0.select(
             fx.Int32(0), in_section_1.select(fx.Int32(1), fx.Int32(2))
         )
 
-    pos_i64 = fx.Int64(positions_t[sect_idx, tok])
-    pos = pos_i64.to(fx.Int32)
+    pos = positions_t[sect_idx, tok].to(fx.Int32)
     cos_v = fx.Float32(cos_t[pos, col])
     sin_v = fx.Float32(sin_t[pos, col])
     return cos_v, sin_v
@@ -228,7 +224,7 @@ def _build_q_kernel(
 
         bid_x = fx.block_idx.x
         bid_t = fx.block_idx.y  # token id within this launch chunk
-        tok = fx.Int32(bid_t) + token_offset
+        tok = bid_t + token_offset
         tid = fx.thread_idx.x  # 0..WAVE-1
 
         def compute_head(head, pair_lane):
@@ -236,7 +232,7 @@ def _build_q_kernel(
             if pair_lane < RMS_GROUP:
                 rms_tile = fx.slice(
                     qkv_rms_tiles,
-                    (tok, head, (None, fx.Int32(pair_lane))),
+                    (tok, head, (None, pair_lane)),
                 )
                 rms_reg = fx.make_rmem_tensor(layout_rms_values, fx.BFloat16)
                 fx.copy_atom_call(copy_rms, rms_tile, rms_reg)
@@ -245,7 +241,7 @@ def _build_q_kernel(
                     value = rms_values[i]
                     sumsq_local = sumsq_local + value * value
 
-            lane_coord = (fx.Int32(pair_lane), None)
+            lane_coord = (pair_lane, None)
             q_pairs = fx.slice(qkv_pair_view, (tok, head, lane_coord))
             w_pairs = fx.slice(weight_pair_view, lane_coord)
             out_pairs = fx.slice(out_pair_view, (tok, head, lane_coord))
@@ -262,12 +258,12 @@ def _build_q_kernel(
             rstd = fx.rsqrt(sumsq * (1.0 / D) + eps, fastmath=fm_fast)
 
             for p in range_constexpr(PAIRS_PER_LANE):
-                col = fx.Int32(pair_lane) + fx.Int32(p * PAIR_LANES)
+                col = pair_lane + p * PAIR_LANES
                 w0 = fx.Float32(w_pairs[p, 0])
                 w1 = fx.Float32(w_pairs[p, 1])
                 if const_expr(gemma_norm):
-                    w0 = w0 + fx.Float32(1.0)
-                    w1 = w1 + fx.Float32(1.0)
+                    w0 = w0 + 1.0
+                    w1 = w1 + 1.0
                 # Match the production bf16 RMSNorm materialization before
                 # applying RoPE in fp32.
                 xn0 = (x0s[p] * rstd * w0).to(fx.BFloat16).to(fx.Float32)
@@ -291,7 +287,7 @@ def _build_q_kernel(
             # production reduction order while using both halves of wave64.
             logical_lane = tid % RMS_GROUP
             logical_group = tid // RMS_GROUP
-            head = fx.Int32(bid_x) * Q_ROWS_PER_WAVE + logical_group
+            head = bid_x * Q_ROWS_PER_WAVE + logical_group
             if head < num_heads_q:
                 compute_head(head, logical_lane)
         else:
@@ -329,9 +325,7 @@ def _build_q_kernel(
             num_heads_q,
             token_offset,
         )
-        grid_heads = (
-            fx.Int64(num_heads_q) + fx.Int64(Q_ROWS_PER_WAVE - 1)
-        ) // fx.Int64(Q_ROWS_PER_WAVE)
+        grid_heads = (fx.Int64(num_heads_q) + (Q_ROWS_PER_WAVE - 1)) // Q_ROWS_PER_WAVE
         k.launch(
             grid=(grid_heads, fx.Int64(num_tokens), 1),
             block=(WAVE, 1, 1),
@@ -430,13 +424,12 @@ def _build_kv_kernel(
             )
         )
         layout_tx_wave_lane = fx.make_layout((WAVES_PER_BLOCK, WAVE), stride=(WAVE, 1))
-        # Two different logical ownership maps are used by each wave:
+        # Two different logical ownership maps of D are used by each wave:
         #  * RMSNorm: 32 lanes own contiguous D/32-element vectors.
-        #  * NEOX pairs: active lanes own strided columns in [0, D/2).
+        #  * NEOX pairs: active lanes own strided columns in [0, D/2), with
+        #    [pair, half] kept as one value mode.
         # Keeping these as layouts makes the distribution independent of the
         # arithmetic used to enumerate each thread's values.
-        # Describe the two per-lane ownership maps of D. RMS uses contiguous
-        # vectors; NEOX composition keeps [pair, half] as one value mode.
         layout_rms_values = fx.make_layout(PROD_VEC_SIZE, stride=1)
         layout_pair_tv = fx.make_layout(
             (PAIR_LANES, (PAIRS_PER_LANE, 2)),
@@ -472,21 +465,19 @@ def _build_kv_kernel(
             return acc
 
         def page_is_coalescible(tok0, lane):
-            base_slot = fx.Int64(slot_mapping[tok0])
+            base_slot = slot_mapping[tok0]
             full_page = tok0 + block_size <= num_tokens
             valid_base = (
-                full_page
-                and (base_slot >= fx.Int64(0))
-                and ((base_slot % fx.Int64(block_size)) == fx.Int64(0))
+                full_page and (base_slot >= 0) and ((base_slot % block_size) == 0)
             )
             mapping_valid = valid_base.select(fx.Int32(1), fx.Int32(0))
             if full_page:
                 for check_it in range_constexpr(_ceil_div(block_size, WAVE)):
                     token_local = lane + WAVE * check_it
                     if token_local < block_size:
-                        tok = tok0 + fx.Int32(token_local)
-                        slot = fx.Int64(slot_mapping[tok])
-                        expected = base_slot + fx.Int64(token_local)
+                        tok = tok0 + token_local
+                        slot = slot_mapping[tok]
+                        expected = base_slot + token_local
                         mapping_valid = mapping_valid & (slot == expected).select(
                             fx.Int32(1), fx.Int32(0)
                         )
@@ -510,7 +501,7 @@ def _build_kv_kernel(
 
             packed = fx.Int32(fx.rocdl.cvt_pk_fp8_f32(T.i32, s0, s1, fx.Int32(0), 0))
             byte0 = packed.to(fx.Int8)
-            byte1 = (packed >> fx.Int32(8)).to(fx.Int8)
+            byte1 = (packed >> 8).to(fx.Int8)
             return byte0, byte1
 
         head = fx.block_idx.x  # kv head 0..H_KV-1
@@ -519,8 +510,8 @@ def _build_kv_kernel(
 
         if const_expr(cache_is_fp8):
             # Precompute 1 / scale
-            k_scale_value = 1 / fx.Float32(k_scale[0])
-            v_scale_value = 1 / fx.Float32(v_scale[0])
+            k_scale_value = 1.0 / k_scale[0]
+            v_scale_value = 1.0 / v_scale[0]
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         k_lds = lds.k_lds
         v_lds = lds.v_lds
@@ -533,9 +524,9 @@ def _build_kv_kernel(
         # ---------------- Phase 1: compute -> LDS stage ----------------
         # The final logical page may be partial, so guard token-sized inputs
         # and outputs. Phase 2 sends partial pages through the scatter path.
-        coord_wl = fx.idx2crd(fx.Int32(t), layout_tx_wave_lane)
-        wid = fx.get(coord_wl, 0)
-        lane = fx.get(coord_wl, 1)
+        coord_wl = fx.idx2crd(t, layout_tx_wave_lane)
+        wid = fx.Int32(fx.get(coord_wl, 0))
+        lane = fx.Int32(fx.get(coord_wl, 1))
         if const_expr(D == 64):
             compute_group = t // RMS_GROUP
             pair_lane = t % RMS_GROUP
@@ -556,7 +547,7 @@ def _build_kv_kernel(
         v_lds_pair_view = fx.composition(
             v_lds_view, fx.make_tile(None, layout_pair_tv)
         )
-        lane_coord = (fx.Int32(pair_lane), None)
+        lane_coord = (pair_lane, None)
         qkv_lane_pairs = fx.slice(
             qkv_pair_view, (None, None, lane_coord)
         )
@@ -568,8 +559,7 @@ def _build_kv_kernel(
             v_lds_pair_view, (None, lane_coord)
         )
         lane_pair_cols = [
-            fx.Int32(pair_lane) + fx.Int32(p * PAIR_LANES)
-            for p in range_constexpr(PAIRS_PER_LANE)
+            pair_lane + p * PAIR_LANES for p in range_constexpr(PAIRS_PER_LANE)
         ]
         if const_expr(emit_flat_kv):
             k_out_pair_view = fx.composition(
@@ -587,10 +577,10 @@ def _build_kv_kernel(
         for it in range_constexpr(PHASE1_ITERS):
             token_local = compute_group + COMPUTE_GROUPS_PER_BLOCK * it
             if token_local < block_size:
-                tok = tok0 + fx.Int32(token_local)
+                tok = tok0 + token_local
                 if tok < num_tokens:
                     if const_expr(emit_flat_kv):
-                        flat_slot_valid = fx.Int64(slot_mapping[tok]) >= fx.Int64(0)
+                        flat_slot_valid = slot_mapping[tok] >= 0
                     # ---- K: RMSNorm (over full D) + interleaved-mrope RoPE +
                     # per-tensor fp8 quant, one wave butterfly + PAIRS_PER_LANE
                     # loop per thread (see _build_q_kernel for the same
@@ -602,7 +592,7 @@ def _build_kv_kernel(
                     if pair_lane < RMS_GROUP:
                         rms_tile = fx.slice(
                             qkv_rms_tiles,
-                            (tok, H_Q + head, (None, fx.Int32(pair_lane))),
+                            (tok, H_Q + head, (None, pair_lane)),
                         )
                         sumsq_local = load_rms_sumsq(rms_tile)
                     sumsq = rms_reduce_add(
@@ -625,15 +615,17 @@ def _build_kv_kernel(
                         v_lds_lane_pairs, (token_local, None)
                     )
 
-                    k_out_pairs = (0, 0)
-                    v_out_pairs = (0, 0)
-                    if const_expr(emit_flat_kv):
-                        k_out_pairs = fx.slice(
-                            k_out_lane_pairs, (tok, head, None)
-                        )
-                        v_out_pairs = fx.slice(
-                            v_out_lane_pairs, (tok, head, None)
-                        )
+                    # NOTE: These are unusde if None; defined always to avoid local definition within branch
+                    k_out_pairs = (
+                        fx.slice(k_out_lane_pairs, (tok, head, None))
+                        if const_expr(emit_flat_kv)
+                        else None
+                    )
+                    v_out_pairs = (
+                        fx.slice(v_out_lane_pairs, (tok, head, None))
+                        if const_expr(emit_flat_kv)
+                        else None
+                    )
                     for p in range_constexpr(PAIRS_PER_LANE):
                         col = lane_pair_cols[p]
                         k0 = fx.Float32(k_pairs[p, 0])
@@ -641,8 +633,8 @@ def _build_kv_kernel(
                         w0 = fx.Float32(w_lane_pairs[p, 0])
                         w1 = fx.Float32(w_lane_pairs[p, 1])
                         if const_expr(gemma_norm):
-                            w0 = w0 + fx.Float32(1.0)
-                            w1 = w1 + fx.Float32(1.0)
+                            w0 = w0 + 1.0
+                            w1 = w1 + 1.0
                         # Production materializes the weighted RMSNorm
                         # result as bf16 before RoPE.
                         xn0 = (k0 * rstd * w0).to(fx.BFloat16).to(fx.Float32)
@@ -695,16 +687,16 @@ def _build_kv_kernel(
             if lane == 0:
                 mapping_ok[0] = mapping_valid
         gpu.barrier()
-        can_coalesce = mapping_ok[0] != fx.Int32(0)
+        can_coalesce = mapping_ok[0] != 0
 
         if can_coalesce:
             # ---------------- Phase 2a: K coalesced write ----------------
-            block_id = fx.Int64(slot_mapping[tok0]) // fx.Int64(block_size)
+            block_id = slot_mapping[tok0] // block_size
             # The block strides are compile-time-specialized. This supports
             # views such as kv[:, 0] / kv[:, 1], whose blocks are internally
             # packed but separated by the other cache plane.
-            k_block_base = block_id * fx.Int64(k_cache_block_stride)
-            v_block_base = block_id * fx.Int64(v_cache_block_stride)
+            k_block_base = block_id * k_cache_block_stride
+            v_block_base = block_id * v_cache_block_stride
             k_cache_block = fx.Tensor(
                 fx.make_view(fx.get_iter(k_cache) + k_block_base, layout_k_cache)
             )
@@ -715,7 +707,7 @@ def _build_kv_kernel(
             for it in range_constexpr(K_ITERS):
                 r = t + KV_THREADS * it
                 if r < K_TOTAL_RUNS:
-                    coord_k_run = fx.idx2crd(fx.Int32(r), layout_k_runs)
+                    coord_k_run = fx.idx2crd(r, layout_k_runs)
                     chunk_k = fx.get(coord_k_run, 0)
                     block_off = fx.get(coord_k_run, 1)
                     src_k = fx.slice(k_lds_runs, (block_off, chunk_k, None))
@@ -729,14 +721,11 @@ def _build_kv_kernel(
             for it in range_constexpr(V_ITERS):
                 r = t + KV_THREADS * it
                 if r < V_TOTAL_RUNS:
-                    coord_v_run = fx.idx2crd(fx.Int32(r), layout_v_runs)
+                    coord_v_run = fx.idx2crd(r, layout_v_runs)
                     tile = fx.get(coord_v_run, 0)
                     d = fx.get(coord_v_run, 1)
                     vals = [v_lds_view[tile * x + j, d] for j in range_constexpr(x)]
-                    if const_expr(cache_is_fp8):
-                        vec_x = vector.from_elements(T.vec(x, T.i8), vals)
-                    else:
-                        vec_x = vector.from_elements(T.vec(x, T.bf16), vals)
+                    vec_x = fx.Vector.from_elements(vals, CACHE_FX_TYPE)
                     dst_v = fx.slice(v_cache_block, (head, tile, d, None))
                     fx.ptr_store(vec_x, fx.get_iter(dst_v))
         else:
@@ -746,17 +735,17 @@ def _build_kv_kernel(
             for it in range_constexpr(SCATTER_ITERS):
                 elem = t + KV_THREADS * it
                 if elem < SCATTER_ELEMS:
-                    coord_stage = fx.idx2crd(fx.Int32(elem), layout_stage)
+                    coord_stage = fx.idx2crd(elem, layout_stage)
                     token_local = fx.get(coord_stage, 0)
                     d = fx.get(coord_stage, 1)
                     tok = tok0 + fx.Int32(token_local)
                     if tok < num_tokens:
-                        slot = fx.Int64(slot_mapping[tok])
-                        if slot >= fx.Int64(0):
-                            block_id = slot // fx.Int64(block_size)
-                            block_off = slot % fx.Int64(block_size)
-                            k_block_base = block_id * fx.Int64(k_cache_block_stride)
-                            v_block_base = block_id * fx.Int64(v_cache_block_stride)
+                        slot = slot_mapping[tok]
+                        if slot >= 0:
+                            block_id = slot // block_size
+                            block_off = slot % block_size
+                            k_block_base = block_id * k_cache_block_stride
+                            v_block_base = block_id * v_cache_block_stride
                             k_cache_block = fx.Tensor(
                                 fx.make_view(
                                     fx.get_iter(k_cache) + k_block_base, layout_k_cache
