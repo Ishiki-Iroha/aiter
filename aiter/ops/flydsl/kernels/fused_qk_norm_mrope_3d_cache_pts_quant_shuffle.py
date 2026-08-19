@@ -12,12 +12,18 @@ Two kernel launches, not one -- see the design note below for why.
 
 Grid / thread mapping
 ----------------------
-Q (built by ``_build_q_kernel``): block = one native wave (``WAVE`` threads).
-For head sizes 128/256, thread ``t`` owns the NEOX pair columns
-``{t + k*WAVE, t + k*WAVE + head_size//2}``. For head size 64 on wave64,
-the two independent 32-lane halves process two heads for the same token, so
-all lanes participate while preserving the production kernel's 32-lane
-RMSNorm groups.
+Q (built by ``_build_q_kernel``): block = ``Q_WAVES_PER_BLOCK`` waves for one
+token; each 32-lane group owns one head and walks ``Q_HEAD_ITERS`` heads, so
+the two independent halves of a wave64 always process two heads at once.
+Within a group, lane ``rl`` holds the ``head_size/32`` contiguous columns at
+``head_size/32 * rl`` -- the distribution the production 32-lane RMSNorm
+reduction order is defined on. The NEOX partner of every column that lane
+``rl`` holds is owned by lane ``rl ^ 16``, so the pair values arrive by one
+lane shuffle and each row is read from memory exactly once instead of twice
+(once for the norm, once for the pairs). ``positions`` and the cos/sin gather
+depend on the token and column but never on the head, so they are hoisted out
+of the head loop and paid once per token rather than once per (token, head).
+This kernel, not the KV one, dominates the op's runtime.
 
 KV (built by ``_build_kv_kernel``): grid = (num_kv_heads, num_page_blocks),
 block = ``KV_THREADS`` threads (``KV_THREADS // WAVE`` waves). K
@@ -163,31 +169,69 @@ def _align_up(value: int, alignment: int) -> int:
 # ============================================================================
 # Q kernel builder
 # ============================================================================
+# Upper bounds on waves per Q workgroup and on the heads each wave walks
+# sequentially. Batching heads is what matters: the per-token mrope gather
+# (``positions`` and cos/sin depend on the token and column, never on the head)
+# is hoisted out of the head loop, so it is paid once per token instead of once
+# per (token, head). Tuned on MI355X for D=128.
+Q_WAVES_PER_BLOCK = 2
+Q_HEAD_ITERS = 16
+
+
+def _q_launch_config(num_heads_q: int) -> tuple[int, int]:
+    """Waves per Q workgroup and heads walked per wave, capped by head count.
+
+    Heads are batched only as far as ``num_heads_q`` reaches, so a small head
+    count does not spend its iterations on guarded-off work.
+    """
+    rows_per_wave = WAVE // RMS_GROUP
+    waves = max(1, min(Q_WAVES_PER_BLOCK, num_heads_q // rows_per_wave))
+    iters = max(1, min(Q_HEAD_ITERS, num_heads_q // (waves * rows_per_wave)))
+    return waves, iters
+
+
 def _build_q_kernel(
     *,
     head_size: int,
+    num_heads_q: int,
     mrope_section: list[int],
     eps: float,
     is_interleaved: bool,
     gemma_norm: bool,
+    waves_per_block: int,
+    head_iters: int,
 ):
     D = head_size
+    H_Q = num_heads_q
     HALF = D // 2
+    # One head is owned by one 32-lane RMSNorm group: lane ``rl`` holds the
+    # ``PROD_VEC_SIZE`` contiguous columns starting at ``PROD_VEC_SIZE * rl``,
+    # which is the distribution the production reduction order is defined on.
+    # The NEOX partner of every column that lane ``rl`` holds lives in lane
+    # ``rl ^ 16``, so the pair values come from one lane shuffle rather than a
+    # second read of the row.
     PROD_VEC_SIZE = D // RMS_GROUP
-    PAIR_LANES = RMS_GROUP if D == 64 else WAVE
-    PAIRS_PER_LANE = HALF // PAIR_LANES
-    Q_ROWS_PER_WAVE = WAVE // RMS_GROUP if D == 64 else 1
+    PAIRS_PER_LANE = PROD_VEC_SIZE // 2
+    PARTNER_XOR = RMS_GROUP // 2
+    # Independent 32-lane groups per wave: 2 heads at once on wave64.
+    ROWS_PER_WAVE = WAVE // RMS_GROUP
+    Q_THREADS = waves_per_block * WAVE
+    HEADS_PER_BLOCK = waves_per_block * ROWS_PER_WAVE * head_iters
+    N_HEAD_BLOCKS = _ceil_div(H_Q, HEADS_PER_BLOCK)
+    # An exact cover folds the head guard away at compile time.
+    NEEDS_HEAD_GUARD = N_HEAD_BLOCKS * HEADS_PER_BLOCK != H_Q
 
-    kname = f"qk_norm_mrope_q_D{D}_flydsl"
+    kname = (
+        f"qk_norm_mrope_q_D{D}_H{H_Q}_w{waves_per_block}h{head_iters}_flydsl"
+    )
 
-    @flyc.kernel(name=kname)
+    @flyc.kernel(name=kname, known_block_size=[Q_THREADS, 1, 1])
     def kernel(
         qkv: fx.Tensor,  # [T, H_Q+H_K+H_V, D] bf16, contig
         positions: fx.Tensor,  # [3, T] i64, arbitrary 2-D layout
         cos_sin: fx.Tensor,  # [max_pos, D] bf16 (cos=[:, :D/2], sin=[:, D/2:])
         q_norm_w: fx.Tensor,  # [D] bf16
         q_out: fx.Tensor,  # [T, H_Q, D] bf16
-        num_heads_q: fx.Int32,
         token_offset: fx.Int32,
     ):
         fm_fast = fx.FastMathFlags.fast
@@ -204,94 +248,99 @@ def _build_q_kernel(
             )
         )
         layout_rms_values = fx.make_layout(PROD_VEC_SIZE, stride=1)
-        layout_pair_tv = fx.make_layout(
-            (PAIR_LANES, (PAIRS_PER_LANE, 2)),
-            stride=(1, (PAIR_LANES, HALF)),
-        )
         qkv_rms_tiles = fx.logical_divide(
             qkv, fx.make_tile(None, None, layout_rms_values)
-        )
-        qkv_pair_view = fx.composition(
-            qkv, fx.make_tile(None, None, layout_pair_tv)
-        )
-        weight_pair_view = fx.composition(q_norm_w, layout_pair_tv)
-        out_pair_view = fx.composition(
-            q_out, fx.make_tile(None, None, layout_pair_tv)
         )
         copy_rms = fx.make_copy_atom(
             fx.UniversalCopy(PROD_VEC_SIZE * fx.BFloat16.width), fx.BFloat16
         )
 
-        bid_x = fx.block_idx.x
+        bid_head = fx.block_idx.x  # head block
         bid_t = fx.block_idx.y  # token id within this launch chunk
         tok = bid_t + token_offset
-        tid = fx.thread_idx.x  # 0..WAVE-1
+        t = fx.thread_idx.x  # 0..Q_THREADS-1
+        wid = t // WAVE
+        lane = t % WAVE
+        rl = lane % RMS_GROUP  # production RMSNorm lane index
+        row_in_wave = lane // RMS_GROUP  # which head of this wave
 
-        def compute_head(head, pair_lane):
-            sumsq_local = fx.Float32(0.0)
-            if pair_lane < RMS_GROUP:
-                rms_tile = fx.slice(
-                    qkv_rms_tiles,
-                    (tok, head, (None, pair_lane)),
-                )
-                rms_reg = fx.make_rmem_tensor(layout_rms_values, fx.BFloat16)
-                fx.copy_atom_call(copy_rms, rms_tile, rms_reg)
-                rms_values = rms_reg.load().to(fx.Float32)
-                for i in range_constexpr(PROD_VEC_SIZE):
-                    value = rms_values[i]
-                    sumsq_local = sumsq_local + value * value
+        # Lanes below the partner offset hold the low half of the head's
+        # columns and take the first half of their group's pairs; their
+        # partners hold the high half and take the rest.
+        is_low = rl < PARTNER_XOR
+        pair_base = (rl % PARTNER_XOR) * PROD_VEC_SIZE + is_low.select(
+            fx.Int32(0), fx.Int32(PAIRS_PER_LANE)
+        )
 
-            lane_coord = (pair_lane, None)
-            q_pairs = fx.slice(qkv_pair_view, (tok, head, lane_coord))
-            w_pairs = fx.slice(weight_pair_view, lane_coord)
-            out_pairs = fx.slice(out_pair_view, (tok, head, lane_coord))
-            x0s, x1s = [], []
-            for p in range_constexpr(PAIRS_PER_LANE):
-                x0s.append(fx.Float32(q_pairs[p, 0]))
-                x1s.append(fx.Float32(q_pairs[p, 1]))
-
-            sumsq = rms_reduce_add(
-                sumsq_local,
-                pair_lane,
-                broadcast_half=D != 64,
+        # Head-independent work, hoisted out of the head loop: every head of
+        # this token shares the same mrope cos/sin gather and norm weights.
+        cols, cos_vs, sin_vs, w0s, w1s = [], [], [], [], []
+        for p in range_constexpr(PAIRS_PER_LANE):
+            col = pair_base + p
+            cos_v, sin_v = mrope_cos_sin(
+                col,
+                tok,
+                positions,
+                cos_t,
+                sin_t,
+                mrope_section,
+                is_interleaved,
             )
+            cols.append(col)
+            cos_vs.append(cos_v)
+            sin_vs.append(sin_v)
+            w0 = fx.Float32(q_norm_w[col])
+            w1 = fx.Float32(q_norm_w[col + HALF])
+            if const_expr(gemma_norm):
+                w0 = w0 + 1.0
+                w1 = w1 + 1.0
+            w0s.append(w0)
+            w1s.append(w1)
+
+        def compute_head(head):
+            rms_tile = fx.slice(qkv_rms_tiles, (tok, head, (None, rl)))
+            rms_reg = fx.make_rmem_tensor(layout_rms_values, fx.BFloat16)
+            fx.copy_atom_call(copy_rms, rms_tile, rms_reg)
+            own = rms_reg.load().to(fx.Float32)
+
+            sumsq_local = fx.Float32(0.0)
+            for i in range_constexpr(PROD_VEC_SIZE):
+                value = own[i]
+                sumsq_local = sumsq_local + value * value
+            sumsq = rms_reduce_add(sumsq_local, rl, broadcast_half=False)
             rstd = fx.rsqrt(sumsq * (1.0 / D) + eps, fastmath=fm_fast)
 
+            # The partner lane's columns complete this lane's NEOX pairs.
+            peer = [
+                own[i].shuffle_xor(PARTNER_XOR, RMS_GROUP)
+                for i in range_constexpr(PROD_VEC_SIZE)
+            ]
+
             for p in range_constexpr(PAIRS_PER_LANE):
-                col = pair_lane + p * PAIR_LANES
-                w0 = fx.Float32(w_pairs[p, 0])
-                w1 = fx.Float32(w_pairs[p, 1])
-                if const_expr(gemma_norm):
-                    w0 = w0 + 1.0
-                    w1 = w1 + 1.0
+                x0 = is_low.select(own[p], peer[PAIRS_PER_LANE + p])
+                x1 = is_low.select(peer[p], own[PAIRS_PER_LANE + p])
                 # Match the production bf16 RMSNorm materialization before
                 # applying RoPE in fp32.
-                xn0 = (x0s[p] * rstd * w0).to(fx.BFloat16).to(fx.Float32)
-                xn1 = (x1s[p] * rstd * w1).to(fx.BFloat16).to(fx.Float32)
-                cos_v, sin_v = mrope_cos_sin(
-                    col,
-                    tok,
-                    positions,
-                    cos_t,
-                    sin_t,
-                    mrope_section,
-                    is_interleaved,
-                )
-                o0 = xn0 * cos_v - xn1 * sin_v
-                o1 = xn1 * cos_v + xn0 * sin_v
-                out_pairs[p, 0] = o0.to(fx.BFloat16)
-                out_pairs[p, 1] = o1.to(fx.BFloat16)
+                xn0 = (x0 * rstd * w0s[p]).to(fx.BFloat16).to(fx.Float32)
+                xn1 = (x1 * rstd * w1s[p]).to(fx.BFloat16).to(fx.Float32)
+                o0 = xn0 * cos_vs[p] - xn1 * sin_vs[p]
+                o1 = xn1 * cos_vs[p] + xn0 * sin_vs[p]
+                q_out[tok, head, cols[p]] = o0.to(fx.BFloat16)
+                q_out[tok, head, cols[p] + HALF] = o1.to(fx.BFloat16)
 
-        if const_expr(D == 64):
-            # Each 32-lane half-wave owns a separate head. This preserves the
-            # production reduction order while using both halves of wave64.
-            logical_lane = tid % RMS_GROUP
-            logical_group = tid // RMS_GROUP
-            head = bid_x * Q_ROWS_PER_WAVE + logical_group
-            if head < num_heads_q:
-                compute_head(head, logical_lane)
-        else:
-            compute_head(bid_x, tid)
+        for i in range_constexpr(head_iters):
+            # Waves of a block sit on adjacent heads at every step, so their
+            # concurrent loads stay within one contiguous qkv region.
+            head = (
+                bid_head * HEADS_PER_BLOCK
+                + (i * waves_per_block + wid) * ROWS_PER_WAVE
+                + row_in_wave
+            )
+            if const_expr(NEEDS_HEAD_GUARD):
+                if head < H_Q:
+                    compute_head(head)
+            else:
+                compute_head(head)
 
     @flyc.jit
     def launch(
@@ -300,7 +349,6 @@ def _build_q_kernel(
         cos_sin: fx.Tensor,
         q_norm_w: fx.Tensor,
         q_out: fx.Tensor,
-        num_heads_q: fx.Int32,
         num_tokens: fx.Int32,
         token_offset: fx.Int32,
         positions_stride_0: fx.Int32,
@@ -322,13 +370,11 @@ def _build_q_kernel(
             cos_sin,
             q_norm_w,
             q_out,
-            num_heads_q,
             token_offset,
         )
-        grid_heads = (fx.Int64(num_heads_q) + (Q_ROWS_PER_WAVE - 1)) // Q_ROWS_PER_WAVE
         k.launch(
-            grid=(grid_heads, fx.Int64(num_tokens), 1),
-            block=(WAVE, 1, 1),
+            grid=(N_HEAD_BLOCKS, fx.Int64(num_tokens), 1),
+            block=(Q_THREADS, 1, 1),
             stream=stream,
         )
 
@@ -822,17 +868,23 @@ def _build_kv_kernel(
 def _compile_q(
     *,
     head_size,
+    num_heads_q,
     mrope_section,
     eps,
     is_interleaved,
     gemma_norm,
+    waves_per_block,
+    head_iters,
 ):
     return _build_q_kernel(
         head_size=head_size,
+        num_heads_q=num_heads_q,
         mrope_section=list(mrope_section),
         eps=eps,
         is_interleaved=is_interleaved,
         gemma_norm=gemma_norm,
+        waves_per_block=waves_per_block,
+        head_iters=head_iters,
     )
 
 
@@ -1126,12 +1178,16 @@ def flydsl_fused_qk_norm_mrope_3d_cache_pts_quant_shuffle(
     if num_tokens == 0:
         return
 
+    q_waves_per_block, q_head_iters = _q_launch_config(H_Q)
     q_launch = _compile_q(
         head_size=D,
+        num_heads_q=H_Q,
         mrope_section=tuple(mrope_section_),
         eps=eps,
         is_interleaved=is_interleaved,
         gemma_norm=gemma_norm,
+        waves_per_block=q_waves_per_block,
+        head_iters=q_head_iters,
     )
     # FlyDSL cannot auto-adapt a layout-dynamic tensor when none of its axes
     # has unit stride (for example positions_storage[:, ::2]). Pass a
@@ -1154,7 +1210,6 @@ def flydsl_fused_qk_norm_mrope_3d_cache_pts_quant_shuffle(
             cos_sin,
             qw,
             q_out_view,
-            H_Q,
             chunk_tokens,
             token_offset,
             positions_stride_0,
