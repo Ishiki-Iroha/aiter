@@ -1181,6 +1181,19 @@ def main() -> None:
                 if slot.ready.data_ptr()
                 == candidate_ready_plan.ready.data_ptr()
             )
+            strict_expected_values = strict_slot.values.clone()
+            strict_expected_scales = strict_slot.scales.clone()
+            barrier(group)
+
+            def poison_strict_remote_destination():
+                for chunk in range(backend.config.chunks_per_source):
+                    for source in range(world):
+                        if source == rank:
+                            continue
+                        strict_slot.value_layout[chunk, source].view(
+                            torch.uint8
+                        ).fill_(0xFF)
+                        strict_slot.scale_layout[chunk, source].zero_()
 
             def reset_strict_queue():
                 if isinstance(candidate_ready_plan, Stage1ReadyPlanV2):
@@ -1200,6 +1213,10 @@ def main() -> None:
             def setup_strict_rg():
                 strict_slot.ready.fill_(strict_slot.local_ready_mask)
                 reset_strict_queue()
+
+            def setup_strict_rg_poison():
+                poison_strict_remote_destination()
+                setup_strict_rg()
 
             def run_strict_r():
                 strict_slot.native_submit.enqueue()
@@ -1256,9 +1273,9 @@ def main() -> None:
 
             setup_strict_g()
             strict_g_output = clone_stage1_output(run_strict_g())
-            setup_strict_rg()
+            setup_strict_rg_poison()
             strict_serial_output = clone_stage1_output(run_strict_serial())
-            setup_strict_rg()
+            setup_strict_rg_poison()
             strict_fused_output = clone_stage1_output(run_strict_fused())
             barrier(group)
             strict_serial_correctness = validate_stage1_all_tensors(
@@ -1273,6 +1290,29 @@ def main() -> None:
                 group,
                 "strict fused Stage1",
             )
+            strict_workspace_mismatches = torch.tensor(
+                [
+                    (
+                        strict_slot.values.view(torch.uint8)
+                        != strict_expected_values.view(torch.uint8)
+                    ).sum(),
+                    (
+                        strict_slot.scales != strict_expected_scales
+                    ).sum(),
+                ],
+                dtype=torch.int64,
+                device=device,
+            )
+            dist.all_reduce(
+                strict_workspace_mismatches,
+                op=dist.ReduceOp.SUM,
+                group=group.device_group,
+            )
+            if bool(strict_workspace_mismatches.any()):
+                raise AssertionError(
+                    "strict Stage1 transport left poisoned payload: "
+                    f"{strict_workspace_mismatches.cpu().tolist()}"
+                )
             strict_status = torch.tensor(
                 [strict_slot.ready[0], strict_slot.native_submit.status()],
                 dtype=torch.int64,
@@ -1313,6 +1353,9 @@ def main() -> None:
                 ),
                 "serial_correctness": strict_serial_correctness,
                 "fused_correctness": strict_fused_correctness,
+                "workspace_byte_mismatches": (
+                    strict_workspace_mismatches.cpu().tolist()
+                ),
                 "ready": int(strict_status[0]),
                 "native_status": int(strict_status[1]),
             }
