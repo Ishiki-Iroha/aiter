@@ -328,6 +328,69 @@ def time_call(fn, group, warmup: int, iterations: int) -> float:
     return statistics.median(samples)
 
 
+def time_call_with_setup(
+    fn, setup, group, warmup: int, iterations: int
+) -> float:
+    """Time only ``fn`` while keeping deterministic state reset out of events."""
+
+    for _ in range(warmup):
+        setup()
+        fn()
+    barrier(group)
+    samples = []
+    for _ in range(iterations):
+        setup()
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        fn()
+        end.record()
+        end.synchronize()
+        sample = torch.tensor(start.elapsed_time(end), device="cuda")
+        dist.all_reduce(sample, op=dist.ReduceOp.MAX, group=group.device_group)
+        samples.append(float(sample.item()))
+    return statistics.median(samples)
+
+
+def clone_stage1_output(output):
+    tensors = output if isinstance(output, tuple) else (output,)
+    cloned = tuple(tensor.clone() for tensor in tensors)
+    return cloned if isinstance(output, tuple) else cloned[0]
+
+
+def validate_stage1_all_tensors(reference, candidate, group, name: str) -> dict:
+    reference_tensors = reference if isinstance(reference, tuple) else (reference,)
+    candidate_tensors = candidate if isinstance(candidate, tuple) else (candidate,)
+    if len(reference_tensors) != len(candidate_tensors):
+        raise AssertionError(f"{name}: Stage1 return arity changed")
+    mismatches = torch.zeros(
+        len(reference_tensors),
+        dtype=torch.int64,
+        device=reference_tensors[0].device,
+    )
+    for index, (expected, actual) in enumerate(
+        zip(reference_tensors, candidate_tensors)
+    ):
+        if expected.shape != actual.shape or expected.dtype != actual.dtype:
+            raise AssertionError(
+                f"{name}: Stage1 tensor contract changed at {index}: "
+                f"{expected.shape}/{expected.dtype} vs "
+                f"{actual.shape}/{actual.dtype}"
+            )
+        mismatches[index] = (
+            expected.contiguous().view(torch.uint8)
+            != actual.contiguous().view(torch.uint8)
+        ).sum()
+    dist.all_reduce(mismatches, op=dist.ReduceOp.SUM, group=group.device_group)
+    result = {
+        f"tensor_{index}_byte_mismatches": int(value)
+        for index, value in enumerate(mismatches.cpu().tolist())
+    }
+    if any(result.values()):
+        raise AssertionError(f"{name}: {result}")
+    return result
+
+
 def make_stage1_ablation_call(
     base_call,
     *,
@@ -711,6 +774,14 @@ def parse_args():
     parser.add_argument("--graph-replays", type=int, default=20)
     parser.add_argument("--profile-kernels", action="store_true")
     parser.add_argument("--stage2-reduce-sweep", action="store_true")
+    parser.add_argument(
+        "--strict-stage1-phases",
+        action="store_true",
+        help=(
+            "Measure production-slot R-only, G/all-ready, strict R->G, "
+            "and ready-aware R||G with identical prepared Stage1 work."
+        ),
+    )
     parser.add_argument("--seed", type=int, default=1234)
     return parser.parse_args()
 
@@ -1101,6 +1172,151 @@ def main() -> None:
                 candidate_ready_plan.work_queue.zero_()
             return candidate_stage1_call()
 
+        strict_stage1_metrics = {}
+        if args.strict_stage1_phases:
+            workspace_set = backend._workspaces[padded_rows]
+            strict_slot = next(
+                slot
+                for slot in workspace_set.slots
+                if slot.ready.data_ptr()
+                == candidate_ready_plan.ready.data_ptr()
+            )
+
+            def reset_strict_queue():
+                if isinstance(candidate_ready_plan, Stage1ReadyPlanV2):
+                    candidate_ready_plan.expert_cursor.zero_()
+                    candidate_ready_plan.completed_tiles.zero_()
+                    candidate_ready_plan.tile_claimed.zero_()
+                else:
+                    candidate_ready_plan.work_queue.zero_()
+
+            def setup_strict_r():
+                strict_slot.ready.fill_(strict_slot.local_ready_mask)
+
+            def setup_strict_g():
+                strict_slot.ready.fill_(strict_slot.full_ready_mask)
+                reset_strict_queue()
+
+            def setup_strict_rg():
+                strict_slot.ready.fill_(strict_slot.local_ready_mask)
+                reset_strict_queue()
+
+            def run_strict_r():
+                strict_slot.native_submit.enqueue()
+                strict_slot.ca_comm.barrier_after_ready(
+                    strict_slot.ready, strict_slot.full_ready_mask
+                )
+
+            def run_strict_g():
+                return candidate_stage1_call()
+
+            def run_strict_serial():
+                strict_slot.native_submit.enqueue()
+                strict_slot.ca_comm.barrier_after_ready(
+                    strict_slot.ready, strict_slot.full_ready_mask
+                )
+                return candidate_stage1_call()
+
+            def run_strict_fused():
+                strict_slot.native_submit.enqueue()
+                output = candidate_stage1_call()
+                strict_slot.ca_comm.barrier_after_ready(
+                    strict_slot.ready, strict_slot.full_ready_mask
+                )
+                return output
+
+            strict_r_ms = time_call_with_setup(
+                run_strict_r,
+                setup_strict_r,
+                group,
+                args.warmup,
+                args.iterations,
+            )
+            strict_g_ms = time_call_with_setup(
+                run_strict_g,
+                setup_strict_g,
+                group,
+                args.warmup,
+                args.iterations,
+            )
+            strict_serial_ms = time_call_with_setup(
+                run_strict_serial,
+                setup_strict_rg,
+                group,
+                args.warmup,
+                args.iterations,
+            )
+            strict_fused_ms = time_call_with_setup(
+                run_strict_fused,
+                setup_strict_rg,
+                group,
+                args.warmup,
+                args.iterations,
+            )
+
+            setup_strict_g()
+            strict_g_output = clone_stage1_output(run_strict_g())
+            setup_strict_rg()
+            strict_serial_output = clone_stage1_output(run_strict_serial())
+            setup_strict_rg()
+            strict_fused_output = clone_stage1_output(run_strict_fused())
+            barrier(group)
+            strict_serial_correctness = validate_stage1_all_tensors(
+                strict_g_output,
+                strict_serial_output,
+                group,
+                "strict serial Stage1",
+            )
+            strict_fused_correctness = validate_stage1_all_tensors(
+                strict_g_output,
+                strict_fused_output,
+                group,
+                "strict fused Stage1",
+            )
+            strict_status = torch.tensor(
+                [strict_slot.ready[0], strict_slot.native_submit.status()],
+                dtype=torch.int64,
+                device=device,
+            )
+            dist.all_reduce(
+                strict_status,
+                op=dist.ReduceOp.MAX,
+                group=group.device_group,
+            )
+            if int(strict_status[0]) != strict_slot.full_ready_mask:
+                raise AssertionError(
+                    "strict Stage1 transport did not drain: "
+                    f"ready={int(strict_status[0])}"
+                )
+            if int(strict_status[1]):
+                raise AssertionError(
+                    "strict Stage1 native submit failed: "
+                    f"status={int(strict_status[1])}"
+                )
+            strict_exposed_ms = max(0.0, strict_fused_ms - strict_g_ms)
+            strict_stage1_metrics = {
+                "r_only_ms": strict_r_ms,
+                "g_all_ready_ms": strict_g_ms,
+                "r_plus_g_ms": strict_r_ms + strict_g_ms,
+                "serial_r_then_g_ms": strict_serial_ms,
+                "fused_r_parallel_g_ms": strict_fused_ms,
+                "serial_sum_delta_ms": (
+                    strict_serial_ms - strict_r_ms - strict_g_ms
+                ),
+                "serial_over_fused": strict_serial_ms / strict_fused_ms,
+                "sum_over_fused": (
+                    strict_r_ms + strict_g_ms
+                ) / strict_fused_ms,
+                "exposed_r_ms": strict_exposed_ms,
+                "unhidden_r": (
+                    strict_exposed_ms / strict_r_ms if strict_r_ms else 0.0
+                ),
+                "serial_correctness": strict_serial_correctness,
+                "fused_correctness": strict_fused_correctness,
+                "ready": int(strict_status[0]),
+                "native_status": int(strict_status[1]),
+            }
+
         reference_stage1_output = run_candidate_stage1_all_ready()
         for name, call in stage1_ablation_calls.items():
             stage1_output = call()
@@ -1329,6 +1545,7 @@ def main() -> None:
                     ),
                     "graph_replays": args.graph_replays,
                     "kernel_profile": kernel_profile,
+                    "strict_stage1_phases": strict_stage1_metrics,
                 },
                 flush=True,
             )
