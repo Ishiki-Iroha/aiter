@@ -1,16 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import functools
+
 import pytest
 import torch
 import torch.nn.functional as F
 
 from aiter.ops.shuffle import shuffle_weight
 from aiter.ops.triton.gemm.basic.gemm_a8w8 import gemm_a8w8 as triton_gemm_a8w8
-from aiter.ops.triton.gluon.gemm_a8w8 import (
-    gemm_a8w8 as gluon_gemm_a8w8,
-)
-from aiter.ops.triton.gluon.gemm_a8w8 import (
+from aiter.ops.triton.gemm.basic.gemm_a8w8 import (
     gemm_a8w8_preshuffle as gluon_gemm_a8w8_preshuffle,
 )
 from aiter.ops.triton.utils._triton import arch_info
@@ -19,6 +18,9 @@ from aiter.ops.triton.utils.gemm_config_utils import (
     get_gemm_config,
 )
 from aiter.ops.triton.utils.types import get_fp8_dtypes, str_to_torch_dtype
+
+# gluon is a backend of the same entry point, not a separate function.
+gluon_gemm_a8w8 = functools.partial(triton_gemm_a8w8, backend="gluon")
 
 DEVICE_ARCH = arch_info.get_arch()
 
@@ -377,3 +379,46 @@ def test_gemm_splitk_skip_reduce(in_dtype, out_dtype, m, n, k, num_ksplit):
 
     b = y_pp.sum(dim=0).to(out_dtype)
     torch.testing.assert_close(a, b, atol=0.02, rtol=1e-2)
+
+
+def test_legacy_gluon_import_path():
+    """The pre-move `aiter.ops.triton.gluon.gemm_a8w8` path must keep importing.
+
+    The _BACKWARD_COMPAT_MAP in aiter/ops/triton/__init__.py redirects it to the
+    shared entry point, so the legacy path now hands back that module and gluon
+    is reached from it with backend="gluon".
+
+    Identity is deliberately not asserted: that redirect returns a spec for the
+    target, so the import machinery re-executes it and the legacy and canonical
+    names end up as two live copies of the same module. That is pre-existing
+    behaviour for every entry in the map, and harmless here because both copies
+    share the same underlying kernel objects.
+    """
+    NEW_PATH = "aiter.ops.triton.gemm.basic.gemm_a8w8"
+
+    # Deep import, from-import, and attribute access off the package.
+    import aiter.ops.triton.gluon.gemm_a8w8 as legacy_module
+    from aiter.ops.triton.gluon.gemm_a8w8 import gemm_a8w8 as legacy_gemm_a8w8
+
+    from aiter.ops.triton.gluon import gemm_a8w8 as legacy_pkg_attr
+
+    assert legacy_module.__name__ == NEW_PATH
+    assert legacy_pkg_attr.__name__ == NEW_PATH
+    assert callable(legacy_gemm_a8w8)
+
+    if DEVICE_ARCH != "gfx950":
+        pytest.skip(
+            "Gluon implementation is not supported on this device (requires CDNA4)."
+        )
+
+    m, n, k = 128, 256, 512
+    x = torch.randint(-8, 8, (m, k), dtype=torch.int8, device="cuda")
+    w = torch.randint(-8, 8, (n, k), dtype=torch.int8, device="cuda")
+    x_scale = torch.rand((m, 1), dtype=torch.float32, device="cuda") * 0.02
+    w_scale = torch.rand((1, n), dtype=torch.float32, device="cuda") * 0.02
+    ref = run_torch(x, w, x_scale, w_scale, None, torch.bfloat16)
+
+    # Both backends stay reachable through the legacy module object.
+    for backend in ("triton", "gluon"):
+        out = legacy_gemm_a8w8(x, w, x_scale, w_scale, backend=backend)
+        torch.testing.assert_close(out, ref, atol=0.02, rtol=1e-2)

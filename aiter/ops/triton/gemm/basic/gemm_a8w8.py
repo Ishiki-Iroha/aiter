@@ -11,9 +11,38 @@ from aiter.ops.triton._triton_kernels.gemm.basic.gemm_a8w8 import (
     _gemm_a8w8_kernel,
     _get_config,
 )
+from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.ops.triton.utils.device_info import get_num_xcds
+from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
+
+# The gluon a8w8 kernels are written against CDNA4 (gl.amd.cdna4.*) and assert
+# gfx950, so that is the only arch they can serve.
+_GLUON_SUPPORTED_ARCHS = ("gfx950",)
+
+
+def _is_gluon_available():
+    """Check if the gluon backend is available for the current GPU architecture."""
+    try:
+        return any(s in get_arch() for s in _GLUON_SUPPORTED_ARCHS)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _get_gluon_config(M: int, N: int, K: int):
+    # get_gemm_config caches internally and returns a fresh deep copy.
+    config, _ = get_gemm_config("GEMM-A8W8", M, N, K, backend="gluon")
+    return config
+
+
+def _fp8_format(dtype):
+    if dtype == torch.float8_e4m3fn:
+        return "e4m3"
+    if dtype == torch.float8_e5m2:
+        return "e5m2"
+    return None  # int8 case
 
 
 def gemm_a8w8(
@@ -26,6 +55,7 @@ def gemm_a8w8(
     y: torch.Tensor | None = None,
     config: dict | None = None,
     skip_reduce: bool | None = False,
+    backend: str | None = None,
 ):
     """
     Computes 8 bit matrix multiplication Y = (X @ W^T) * (x_scale * w_scale) with optional bias.
@@ -59,6 +89,65 @@ def gemm_a8w8(
     N, K = w.shape
 
     w = w.T
+
+    # Unlike the gfx1250 gluon paths, which auto-select because gluon is the only
+    # tuned backend there, gfx950 already has a tuned triton a8w8 kernel -- so
+    # gluon stays opt-in here and the default is unchanged. Flip this to
+    # `"gluon" if _is_gluon_available() else "triton"` once gluon is measured
+    # faster on gfx950.
+    if backend is None:
+        backend = "triton"
+    backend = backend.lower()
+    assert backend in (
+        "triton",
+        "gluon",
+    ), f"Unknown backend '{backend}', must be 'triton' or 'gluon'"
+
+    if backend == "gluon":
+        assert (
+            _is_gluon_available()
+        ), f"Gluon backend requires one of {_GLUON_SUPPORTED_ARCHS}, got '{get_arch()}'"
+        assert x.dtype == w.dtype, "Input types must be the same"
+        from aiter.ops.triton._gluon_kernels.gfx950.gemm.basic.gemm_a8w8 import (
+            _gemm_a8w8_kernel as _gluon_gemm_a8w8_kernel,
+        )
+
+        _LOGGER.info(
+            f"GEMM_A8W8 [gluon/{get_arch()}]: x={tuple(x.shape)} w={tuple(w.shape)}"
+        )
+
+        if y is None:
+            y = torch.empty((M, N), dtype=dtype, device=x.device)
+        if config is None:
+            config = _get_gluon_config(M, N, K)
+
+        grid = (
+            triton.cdiv(M, config["BLOCK_SIZE_M"])
+            * triton.cdiv(N, config["BLOCK_SIZE_N"]),
+        )
+        _gluon_gemm_a8w8_kernel[grid](
+            x,
+            w,
+            x_scale,
+            w_scale,
+            bias,
+            y,
+            M,
+            N,
+            K,
+            x.stride(0),
+            x.stride(1),
+            w.stride(0),
+            w.stride(1),
+            y.stride(0),
+            y.stride(1),
+            bias is not None,
+            NUM_XCDS=get_num_xcds(),
+            NUM_WARPS=config["num_warps"],
+            **config,
+            FP8_FORMAT=_fp8_format(x.dtype),
+        )
+        return y
 
     if config is None:
         config, _ = _get_config(M, N, K)
@@ -135,5 +224,92 @@ def gemm_a8w8(
             use_activation=False,
             KERNEL_NAME="_gemm_a8w8_reduce_kernel",
         )
+
+    return y
+
+
+def gemm_a8w8_preshuffle(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    dtype: float | None = torch.bfloat16,
+    y: torch.Tensor | None = None,
+    config: dict | None = None,
+):
+    """
+    Computes 8 bit matrix multiplication Y = (X @ W^T) * (x_scale * w_scale) with optional bias,
+    taking weights in a pre-shuffled layout for better memory access.
+
+    Gluon-only: there is no triton a8w8 preshuffle kernel, so this requires one of
+    _GLUON_SUPPORTED_ARCHS.
+
+    Args:
+        x (torch.Tensor): INT8/FP8 input matrix with shape (M, K).
+        w (torch.Tensor): INT8/FP8 weight matrix pre-shuffled to (N*16, K//16),
+            internally transposed.
+        x_scale (torch.Tensor): Scale factor for x with shape (M, 1) or (M,).
+        w_scale (torch.Tensor): Scale factor for w with shape (1, N) or (N,).
+        bias (Optional[torch.Tensor]): Bias vector with shape (N,).
+        dtype (Optional[torch.dtype]): Output datatype (BF16 or FP16).
+        y (Optional[torch.Tensor]): Pre-allocated output tensor with shape (M, N).
+        config (Optional[dict]): Kernel tuning parameters (BLOCK_SIZE_M, BLOCK_SIZE_N,
+            BLOCK_SIZE_K, GROUP_SIZE_M).
+
+    Returns:
+        torch.Tensor: Output with shape (M, N) in higher precision format.
+    """
+    assert (
+        _is_gluon_available()
+    ), f"gemm_a8w8_preshuffle requires one of {_GLUON_SUPPORTED_ARCHS}, got '{get_arch()}'"
+    from aiter.ops.triton._gluon_kernels.gfx950.gemm.basic.gemm_a8w8 import (
+        _gemm_a8w8_preshuffled_kernel as _gluon_gemm_a8w8_preshuffled_kernel,
+    )
+
+    _LOGGER.info(
+        f"GEMM_A8W8 PRESHUFFLE [gluon/{get_arch()}]: x={tuple(x.shape)} w={tuple(w.shape)}"
+    )
+
+    M, K = x.shape
+    N, K = w.shape
+    N = N * 16
+    K = K // 16
+
+    if y is None:
+        y = torch.empty((M, N), dtype=dtype, device=x.device)
+
+    if config is None:
+        config = _get_gluon_config(M, N, K)
+
+    assert (
+        K % config["BLOCK_SIZE_K"] == 0
+    ), "K must be multiple of BLOCK_SIZE_K for preshuffling"
+
+    grid = (
+        triton.cdiv(M, config["BLOCK_SIZE_M"]) * triton.cdiv(N, config["BLOCK_SIZE_N"]),
+    )
+    _gluon_gemm_a8w8_preshuffled_kernel[grid](
+        x,
+        w,
+        x_scale,
+        w_scale,
+        bias,
+        y,
+        M,
+        N,
+        K,
+        x.stride(0),
+        x.stride(1),
+        w.stride(0),
+        w.stride(1),
+        y.stride(0),
+        y.stride(1),
+        bias is not None,
+        NUM_XCDS=get_num_xcds(),
+        NUM_WARPS=config["num_warps"],
+        **config,
+        FP8_FORMAT=_fp8_format(x.dtype),
+    )
 
     return y

@@ -1,3 +1,4 @@
+import functools
 import math
 import sys
 from collections.abc import Callable
@@ -5,10 +6,7 @@ from collections.abc import Callable
 import triton
 
 from aiter.ops.triton.gemm.basic.gemm_a8w8 import gemm_a8w8 as triton_gemm_a8w8
-from aiter.ops.triton.gluon.gemm_a8w8 import (
-    gemm_a8w8 as gluon_gemm_a8w8,
-)
-from aiter.ops.triton.gluon.gemm_a8w8 import (
+from aiter.ops.triton.gemm.basic.gemm_a8w8 import (
     gemm_a8w8_preshuffle as gluon_gemm_a8w8_preshuffle,
 )
 from aiter.ops.triton.utils.types import str_to_torch_dtype
@@ -26,6 +24,9 @@ from op_tests.op_benchmarks.triton.utils.benchmark_utils import (
 from op_tests.triton_tests.gemm.basic.test_gemm_a8w8 import (
     generate_gemm_a8w8_inputs,
 )
+
+# gluon is a backend of the same entry point, not a separate function.
+gluon_gemm_a8w8 = functools.partial(triton_gemm_a8w8, backend="gluon")
 
 
 def bench_gemm_fn(

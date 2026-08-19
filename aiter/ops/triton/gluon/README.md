@@ -66,6 +66,14 @@ Some features (e.g., scheduling hints like `sched_barrier`) require the [AMD Glu
 
 ### `gemm_a8w8.py` — INT8/FP8 GEMM
 
+**Moved.** The kernels now live in
+`aiter/ops/triton/_gluon_kernels/gfx950/gemm/basic/gemm_a8w8.py`, and the
+host-side entry points in `aiter/ops/triton/gemm/basic/gemm_a8w8.py`, where
+gluon is selected with `gemm_a8w8(..., backend="gluon")`. The old
+`aiter.ops.triton.gluon.gemm_a8w8` import path still works, redirected by the
+`_BACKWARD_COMPAT_MAP` in `aiter/ops/triton/__init__.py`; select gluon from it
+with `backend="gluon"`.
+
 **Functions:** `gemm_a8w8(x, w, x_scale, w_scale, bias=None, dtype=bf16, y=None, config=None)`, `gemm_a8w8_preshuffle(...)`
 
 **Description:** C = A &times; B^T with per-tensor row/column scales and optional bias. The `preshuffle` variant expects weights in a pre-shuffled `[N*16, K//16]` layout for better memory access.
